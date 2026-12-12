@@ -1,0 +1,220 @@
+import { describe, it, expect } from "vitest";
+import { defaultStrategySettings, newQuote } from "@cpptrader/shared";
+import { MarketDataPort } from "@cpptrader/strategy-engine";
+import { AlpacaAdapter, AlpacaNoSharesError } from "@cpptrader/broker-adapter";
+import { AccountEngine, EngineState } from "./accountEngine.js";
+
+// Drives the real engine (broker, strategy, risk) with a price feed the
+// test controls. The market is "open" when the last trade time is recent.
+function setup(savedState?: EngineState, manual = new Map(), mirror: AlpacaAdapter | null = null) {
+  const feed = { price: 100, tradedTs: null as number | null, now: Date.now() / 1000 };
+  const market: MarketDataPort = {
+    trending: async () => [],
+    news: async () => [],
+    quote: async (symbol) => ({
+      ...newQuote(symbol),
+      price: feed.price,
+      market_timestamp: feed.tradedTs ?? feed.now,
+      fetched_at: feed.now,
+    }),
+    historyBars: async () => [],
+    weeklyBars: async () => [],
+  };
+  const logs: string[] = [];
+  const engine = new AccountEngine({
+    variant: "yahoo_only",
+    startingCash: 10000,
+    settings: { ...defaultStrategySettings(), enabled: true, auto_discover: false },
+    market,
+    mirrorAdapter: mirror,
+    displayQuoteAdapter: null,
+    manualOverrides: manual,
+    savedState,
+    log: (m) => logs.push(m),
+  });
+  const tick = async (price: number, seconds = 3) => {
+    feed.price = price;
+    feed.now += seconds;
+    await engine.tickSymbol("ABC", feed.now);
+  };
+  return { engine, feed, tick, logs };
+}
+
+// Warm up the swing window, then dip so the resting buy fills.
+async function buyIn(tick: (price: number, seconds?: number) => Promise<void>) {
+  for (const p of [100, 102, 99, 101, 100, 102, 101]) await tick(p, 12);
+  for (let i = 0; i < 6; i++) await tick(99, 12);
+}
+
+describe("AccountEngine end to end", () => {
+  it("places a buy and fills it when the price reaches it", async () => {
+    const { engine, tick } = setup();
+    engine.openSymbol("ABC");
+    await buyIn(tick);
+    expect(engine.account.positions.ABC.shares).toBeGreaterThan(0);
+    expect(engine.account.cash).toBeLessThan(10000);
+  });
+
+  it("exposes per-symbol tab data without changing the algorithm", async () => {
+    const { engine, feed, tick } = setup();
+    engine.openSymbol("ABC");
+    await buyIn(tick);
+    const before = engine.account.positions.ABC.shares;
+    const view = engine.symbolViews(feed.now).ABC;
+    expect(view).toBeDefined();
+    expect(view.lastPrice).toBeGreaterThan(0);
+    expect(view.priceHistory.length).toBeGreaterThan(0);
+    expect(view.holding.shares).toBe(before);
+    expect(view.ga.population).toBeGreaterThan(1);
+    expect(view.tradingEnabled).toBe(true);
+    // Purely a read: the engine's own position is untouched.
+    expect(engine.account.positions.ABC.shares).toBe(before);
+  });
+
+  it("holds a falling position instead of selling at a loss", async () => {
+    const { engine, tick } = setup();
+    engine.openSymbol("ABC");
+    await buyIn(tick);
+    for (const p of [92, 90, 88, 86]) await tick(p);
+    expect(engine.account.positions.ABC.shares).toBeGreaterThan(0);
+    expect(engine.account.realized_pnl).toBe(0);
+    expect(engine.exportState().trades.ABC.openTradeTs).not.toBeNull();
+  });
+  it("places and fills nothing while the market is closed", async () => {
+    const { engine, feed, tick } = setup();
+    engine.openSymbol("ABC");
+    feed.tradedTs = feed.now - 3600;
+    await buyIn(tick);
+    expect(engine.account.orders).toEqual([]);
+    expect(engine.listClosedMarkets()).toEqual(["ABC"]);
+  });
+
+  it("resumes cash and positions from saved state", async () => {
+    const first = setup();
+    first.engine.openSymbol("ABC");
+    await buyIn(first.tick);
+    const saved = JSON.parse(JSON.stringify(first.engine.exportState())) as EngineState;
+    const { engine } = setup(saved);
+    expect(engine.account.cash).toBe(first.engine.account.cash);
+    expect(engine.account.positions.ABC).toEqual(first.engine.account.positions.ABC);
+    expect(engine.listOpenSymbols()).toEqual(["ABC"]);
+    expect(engine.equity()).toBeCloseTo(first.engine.equity());
+  });
+
+  it("blocks new buys once the daily loss limit is hit", async () => {
+    const { engine, tick } = setup();
+    engine.openSymbol("ABC");
+    engine.risk.recordRealizedPnl(-600);
+    await buyIn(tick);
+    expect(engine.account.positions.ABC?.shares ?? 0).toBe(0);
+  });
+
+  it("cancels waiting orders when trading is switched off", async () => {
+    const { engine, tick } = setup();
+    engine.openSymbol("ABC");
+    for (const p of [100, 102, 99, 101, 100, 102, 101]) await tick(p, 12);
+    engine.updateSettings({ ...defaultStrategySettings(), enabled: false });
+    expect(engine.account.orders.filter((o) => o.status === "OPEN" || o.status === "SUBMITTING")).toEqual([]);
+  });
+
+  it("retries a sell mirror Alpaca could not see yet instead of pausing trading", async () => {
+    // A SELL whose mirrored BUY is still filling on Alpaca: the first two
+    // mirror submissions see no shares, the third goes through.
+    let sellSubmissions = 0;
+    const mirror = {
+      submitMarket: async (symbol: string, side: "BUY" | "SELL", shares: number) => {
+        if (side === "SELL" && ++sellSubmissions <= 2) throw new AlpacaNoSharesError("no shares actually held on Alpaca yet");
+        return `mirror-${sellSubmissions}`;
+      },
+      fetchOrderStatus: async () => "filled",
+      fetchQuote: async () => 100,
+    } as unknown as AlpacaAdapter;
+    const { engine, feed, tick, logs } = setup(undefined, new Map(), mirror);
+    engine.openSymbol("ABC");
+    await buyIn(tick);
+    engine.sellNow("ABC", feed.now);
+    await tick(101); // green -- the sell fills, its mirror submission fails
+    await new Promise((resolve) => setTimeout(resolve, 10)); // let the fire-and-forget mirror settle
+    expect(engine.mirrorWarning).toBeNull(); // trading NOT paused
+    expect(engine.account.positions.ABC.shares).toBe(0);
+
+    const queue = (
+      engine as unknown as { mirrorRetries: { lastAttemptTs: number }[] }
+    ).mirrorRetries;
+    expect(queue).toHaveLength(1);
+
+    // First automatic retry still sees no shares -- still not paused.
+    queue[0].lastAttemptTs = Date.now() - 60_000;
+    await engine.checkMirrors();
+    expect(engine.mirrorWarning).toBeNull();
+
+    // Next retry goes through.
+    queue[0].lastAttemptTs = Date.now() - 60_000;
+    await engine.checkMirrors();
+    expect(engine.mirrorWarning).toBeNull();
+    expect(sellSubmissions).toBe(3);
+    expect(logs.some((l) => l.startsWith("RECOVERED"))).toBe(true);
+  });
+
+  it("flags the mirror only when a retried sell is really rejected by Alpaca", async () => {
+    const mirror = {
+      submitMarket: async () => {
+        throw new AlpacaNoSharesError("no shares actually held on Alpaca yet");
+      },
+      fetchOrderStatus: async () => "filled",
+      fetchQuote: async () => 100,
+    } as unknown as AlpacaAdapter;
+    const { engine, feed, tick } = setup(undefined, new Map(), mirror);
+    engine.openSymbol("ABC");
+    await buyIn(tick);
+    engine.sellNow("ABC", feed.now);
+    await tick(101);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(engine.mirrorWarning).toBeNull();
+
+    // Push the queue past its give-up window.
+    const queue = (
+      engine as unknown as { mirrorRetries: { lastAttemptTs: number; firstAttemptTs: number }[] }
+    ).mirrorRetries;
+    queue[0].firstAttemptTs = Date.now() - 11 * 60_000;
+    queue[0].lastAttemptTs = Date.now() - 60_000;
+    await engine.checkMirrors();
+    expect(engine.mirrorWarning).toContain("New buys are paused");
+    expect(engine.account.orders.filter((o) => o.side === "BUY" && o.status === "OPEN")).toEqual([]);
+  });
+});
+
+describe("AccountEngine user controls", () => {
+  it("buys and sells at the user's prices, even with automatic trading off", async () => {
+    const { engine, tick } = setup();
+    engine.updateSettings({ ...defaultStrategySettings(), enabled: false });
+    engine.setOverride("ABC", { buy_price: 95, sell_price: 105, dollars: 1000 });
+    for (const p of [100, 100]) await tick(p, 12);
+    expect(engine.account.positions.ABC?.shares ?? 0).toBe(0);
+    for (const p of [94, 94]) await tick(p, 12);
+    expect(engine.account.positions.ABC.shares).toBe(10);
+    for (const p of [104, 106, 106]) await tick(p, 12);
+    expect(engine.account.positions.ABC.shares).toBe(0);
+    expect(engine.account.realized_pnl).toBeGreaterThan(0);
+  });
+
+  it("sells everything on request and drops the user's prices", async () => {
+    const { engine, feed, tick } = setup();
+    engine.setOverride("ABC", { buy_price: 101, dollars: 1000 });
+    for (const p of [100, 100]) await tick(p, 12);
+    expect(engine.account.positions.ABC.shares).toBeGreaterThan(0);
+    engine.sellNow("ABC", feed.now);
+    await tick(100); // at cost -- not green yet, so the sell waits
+    expect(engine.account.positions.ABC.shares).toBeGreaterThan(0);
+    await tick(101); // green -- now it completes
+    expect(engine.account.positions.ABC.shares).toBe(0);
+    expect(engine.listOverrides()).toEqual({});
+  });
+
+  it("keeps the user's prices across a restart", () => {
+    const first = setup();
+    first.engine.setOverride("ABC", { sell_price: 120, dollars: 0 });
+    const { engine } = setup(JSON.parse(JSON.stringify(first.engine.exportState())));
+    expect(engine.listOverrides()).toEqual({ ABC: { sell_price: 120, dollars: 0 } });
+  });
+});

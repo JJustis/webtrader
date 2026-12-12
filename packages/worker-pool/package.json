@@ -1,0 +1,17 @@
+{
+  "name": "@cpptrader/worker-pool",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -b",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@cpptrader/shared": "*",
+    "@cpptrader/strategy-engine": "*",
+    "@cpptrader/market-data": "*",
+    "@cpptrader/broker-adapter": "*"
+  }
+}

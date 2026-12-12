@@ -1,0 +1,361 @@
+import { useCallback, useEffect, useState } from "react";
+import { AccountSnapshot } from "../types";
+
+export type AuthedFetch = (path: string, options?: RequestInit) => Promise<any>;
+
+const NUMBER_SETTINGS = [
+  ["profit_lock_dollars", "Sell at profit ($)"],
+  ["take_profit_pct", "Take profit (%)"],
+  ["trade_dollars", "Amount per trade ($)"],
+  ["max_positions", "Max positions"],
+  ["aggressiveness", "Aggressiveness (0 to 1)"],
+] as const;
+
+type Settings = Record<string, number | boolean>;
+
+// Trading switch, main settings and the watched stocks of one account.
+export function AccountControls({
+  accountId,
+  snapshot,
+  authedFetch,
+  onError,
+}: {
+  accountId: string;
+  snapshot: AccountSnapshot | null;
+  authedFetch: AuthedFetch;
+  onError: (message: string | null) => void;
+}) {
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [symbol, setSymbol] = useState("");
+
+  const run = useCallback(
+    async (action: () => Promise<void>) => {
+      try {
+        onError(null);
+        await action();
+      } catch (e) {
+        onError((e as Error).message);
+      }
+    },
+    [onError]
+  );
+
+  useEffect(() => {
+    run(async () => setSettings(await authedFetch(`/api/accounts/${accountId}/settings`)));
+  }, [accountId, authedFetch, run]);
+
+  if (!settings) return null;
+
+  const save = (patch: Settings) =>
+    run(async () => {
+      setSettings(await authedFetch(`/api/accounts/${accountId}/settings`, { method: "PUT", body: JSON.stringify(patch) }));
+      setDraft({});
+    });
+
+  const symbolAction = (action: "open-symbol" | "close-symbol" | "sell", value: string) =>
+    run(async () => {
+      await authedFetch(`/api/accounts/${accountId}/${action}`, { method: "POST", body: JSON.stringify({ symbol: value }) });
+      setSymbol("");
+    });
+
+  const toggle = (key: "enabled" | "auto_discover", label: string) => (
+    <label className="switch">
+      <input type="checkbox" role="switch" checked={settings[key] === true} onChange={(e) => save({ [key]: e.target.checked })} />
+      {label}
+    </label>
+  );
+
+  return (
+    <>
+      {snapshot?.killSwitch && <div className="notice">Daily loss limit reached: no new buys until tomorrow.</div>}
+      {snapshot?.mirrorWarning && <div className="notice bad">{snapshot.mirrorWarning}</div>}
+
+      <section className="card">
+        <div className="card-head">
+          <h3>Trading settings</h3>
+          <div className="row">
+            {toggle("enabled", "Automatic trading")}
+            {toggle("auto_discover", "Find stocks automatically")}
+          </div>
+        </div>
+        {!settings.enabled && (
+          <p className="hint">Automatic trading is off: the bot places no orders and does not sell shares you already hold.</p>
+        )}
+        <div className="settings-grid">
+          {NUMBER_SETTINGS.map(([key, label]) => (
+            <label key={key} className="field">
+              {label}
+              <input
+                type="number"
+                step="any"
+                value={draft[key] ?? String(settings[key])}
+                onChange={(e) => setDraft({ ...draft, [key]: e.target.value })}
+                onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+                onBlur={() => draft[key] !== undefined && save({ [key]: Number(draft[key]) })}
+              />
+            </label>
+          ))}
+        </div>
+      </section>
+
+      <section className="card">
+        <div className="card-head">
+          <h3>Stocks</h3>
+          {snapshot && (
+            <form
+              className="row"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (symbol.trim()) symbolAction("open-symbol", symbol);
+              }}
+            >
+              <input aria-label="Stock symbol" placeholder="Symbol, e.g. AAPL" value={symbol} onChange={(e) => setSymbol(e.target.value)} />
+              <button type="submit" className="btn primary">
+                Add stock
+              </button>
+            </form>
+          )}
+        </div>
+        {!snapshot && <p className="hint">Press Start to add stocks and set your own buy and sell prices.</p>}
+        {snapshot && snapshot.openSymbols.length === 0 && (
+          <p className="hint">No stocks yet. Add one above, or turn on automatic trading and finding stocks.</p>
+        )}
+        {snapshot && snapshot.openSymbols.length > 0 && (
+          <>
+            <div className="scroll">
+              <div className="stocks">
+                <div className="stock-row head">
+                  <span>Stock</span>
+                  <span>Price</span>
+                  <span>Shares</span>
+                  <span>Buy at ($)</span>
+                  <span>Sell at ($)</span>
+                  <span>Buy amount ($)</span>
+                  <span />
+                </div>
+                {snapshot.openSymbols.map((s) => (
+                  <SymbolRow
+                    key={s}
+                    symbol={s}
+                    price={snapshot.lastPrices[s]}
+                    shares={snapshot.positions[s]?.shares ?? 0}
+                    closed={snapshot.closedMarkets.includes(s)}
+                    override={snapshot.overrides[s]}
+                    onSet={(prices) =>
+                      run(async () => {
+                        await authedFetch(`/api/accounts/${accountId}/override`, { method: "PUT", body: JSON.stringify({ symbol: s, ...prices }) });
+                      })
+                    }
+                    onSell={() => symbolAction("sell", s)}
+                    onRemove={() => symbolAction("close-symbol", s)}
+                  />
+                ))}
+              </div>
+            </div>
+            <p className="hint">
+              Your own prices replace the automatic strategy for that stock, including its automatic exits, and repeat until you
+              clear them. They work even with automatic trading off.
+            </p>
+          </>
+        )}
+      </section>
+    </>
+  );
+}
+
+type Prices = { buyPrice: number | null; sellPrice: number | null; dollars: number | null };
+
+// Price, holding and the user's own buy/sell prices for one stock.
+function SymbolRow({
+  symbol,
+  price,
+  shares,
+  closed,
+  override,
+  onSet,
+  onSell,
+  onRemove,
+}: {
+  symbol: string;
+  price: number | undefined;
+  shares: number;
+  closed: boolean;
+  override: AccountSnapshot["overrides"][string] | undefined;
+  onSet: (prices: Prices) => void;
+  onSell: () => void;
+  onRemove: () => void;
+}) {
+  const [buy, setBuy] = useState(String(override?.buy_price ?? ""));
+  const [sell, setSell] = useState(String(override?.sell_price ?? ""));
+  const [dollars, setDollars] = useState(String(override?.dollars || ""));
+  const value = (v: string) => (v.trim() === "" ? null : Number(v));
+  const field = (label: string, v: string, set: (v: string) => void) => (
+    <input aria-label={`${symbol} ${label}`} type="number" step="any" min="0" placeholder="-" value={v} onChange={(e) => set(e.target.value)} />
+  );
+
+  return (
+    <form
+      className="stock-row"
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSet({ buyPrice: value(buy), sellPrice: value(sell), dollars: value(dollars) });
+      }}
+    >
+      <strong className="stock-name">
+        {symbol}
+        {override && <small className="up">your prices</small>}
+        {closed && <small style={{ color: "var(--warn)" }}>market closed</small>}
+      </strong>
+      <span>{price === undefined ? "-" : `$${price.toFixed(2)}`}</span>
+      <span>{shares}</span>
+      {field("buy at", buy, setBuy)}
+      {field("sell at", sell, setSell)}
+      {field("buy amount", dollars, setDollars)}
+      <span className="stock-actions">
+        <button type="submit" className="btn primary">
+          Set
+        </button>
+        <button
+          type="button"
+          className="btn"
+          disabled={!override}
+          onClick={() => {
+            setBuy("");
+            setSell("");
+            setDollars("");
+            onSet({ buyPrice: null, sellPrice: null, dollars: null });
+          }}
+        >
+          Clear
+        </button>
+        <button type="button" className="btn danger" disabled={shares <= 0 || closed} onClick={onSell}>
+          Sell now
+        </button>
+        <button type="button" className="btn quiet" disabled={shares > 0} aria-label={`Stop watching ${symbol}`} title={`Stop watching ${symbol}`} onClick={onRemove}>
+          ✕
+        </button>
+      </span>
+    </form>
+  );
+}
+
+// Alpaca API keys (paper + live). They are sent once and never shown again.
+function CredentialSection({
+  title,
+  hint,
+  saved,
+  isPaper,
+  onSave,
+  onRemove,
+}: {
+  title: string;
+  hint?: string;
+  saved: boolean;
+  isPaper: boolean;
+  onSave: (apiKey: string, apiSecret: string, isPaper: boolean) => Promise<void>;
+  onRemove: (kind: "paper" | "live") => Promise<void>;
+}) {
+  const [apiKey, setApiKey] = useState("");
+  const [apiSecret, setApiSecret] = useState("");
+  const kind = isPaper ? "paper" : "live";
+
+  return (
+    <div className="cred-section">
+      <div className="card-head">
+        <div>
+          <h3>{title}</h3>
+          {hint && <p className="hint">{hint}</p>}
+        </div>
+        <span className={`pill ${saved ? "on" : ""}`}>{saved ? "saved" : "not set"}</span>
+      </div>
+      <form
+        className="row"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          await onSave(apiKey.trim(), apiSecret.trim(), isPaper);
+          setApiKey("");
+          setApiSecret("");
+        }}
+      >
+        <label className="field">
+          API key
+          <input type="password" autoComplete="off" required value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
+        </label>
+        <label className="field">
+          API secret
+          <input type="password" autoComplete="off" required value={apiSecret} onChange={(e) => setApiSecret(e.target.value)} />
+        </label>
+        <button type="submit" className={isPaper ? "btn primary" : "btn warn"}>
+          Save
+        </button>
+        {saved && (
+          <button type="button" className="btn danger" onClick={() => onRemove(kind)}>
+            Remove
+          </button>
+        )}
+      </form>
+    </div>
+  );
+}
+
+export function AlpacaKeys({ authedFetch, onError }: { authedFetch: AuthedFetch; onError: (message: string | null) => void }) {
+  const [status, setStatus] = useState<{ hasPaper: boolean; hasLive: boolean } | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await authedFetch("/api/credentials/alpaca/status"));
+    } catch (e) {
+      onError((e as Error).message);
+    }
+  }, [authedFetch, onError]);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  async function save(apiKey: string, apiSecret: string, isPaper: boolean) {
+    try {
+      onError(null);
+      await authedFetch("/api/credentials/alpaca", {
+        method: "PUT",
+        body: JSON.stringify({ apiKey, apiSecret, isPaper }),
+      });
+      await refresh();
+    } catch (e) {
+      onError((e as Error).message);
+    }
+  }
+
+  async function remove(kind: "paper" | "live") {
+    try {
+      onError(null);
+      await authedFetch(`/api/credentials/alpaca/${kind}`, { method: "DELETE" });
+      await refresh();
+    } catch (e) {
+      onError((e as Error).message);
+    }
+  }
+
+  return (
+    <section className="card">
+      <CredentialSection
+        title="Alpaca paper keys"
+        hint="Used for Alpaca paper trading and live quote display."
+        saved={status?.hasPaper === true}
+        isPaper={true}
+        onSave={save}
+        onRemove={remove}
+      />
+      <hr className="cred-divider" />
+      <CredentialSection
+        title="Alpaca live keys (real money)"
+        hint="Used when you click Go live on an Alpaca paper account or run an Alpaca live account."
+        saved={status?.hasLive === true}
+        isPaper={false}
+        onSave={save}
+        onRemove={remove}
+      />
+    </section>
+  );
+}

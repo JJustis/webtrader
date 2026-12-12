@@ -1,0 +1,19 @@
+{
+  "name": "cpptrader-web",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w packages/shared -w packages/strategy-engine -w packages/market-data -w packages/broker-adapter -w packages/worker-pool -w packages/api-server -w packages/frontend",
+    "test": "npm run test --workspaces --if-present"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.4",
+    "typescript": "^5.6.2",
+    "vitest": "^2.1.1"
+  },
+  "dependencies": {
+    "codex": "^0.2.3"
+  }
+}

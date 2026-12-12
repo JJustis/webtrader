@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build output (rebuild with install.bat / npm run build)
+dist/
+*.tsbuildinfo
+
+# Environment / secrets (dev secrets live in ~/.cpptrader, but keep
+# any stray .env out of the repo regardless)
+.env
+.env.*
+*.pem
+*.key
+
+# Logs
+npm-debug.log*
+*.log
+
+# OS junk
+Thumbs.db
+.DS_Store
+
+# Stale duplicate of the repo accidentally nested inside packages/
+packages/packages/
+
+# AI agent tooling kit (not part of the app)
+.agent/

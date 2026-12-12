@@ -1,0 +1,82 @@
+import { Quote } from "@cpptrader/shared";
+
+// Per-symbol/per-account working state, equivalent to AutoTraderBot's
+// private std::map<string, T> members in autotrader_bot.h. Explicit
+// state object (rather than class fields mutated in place) so the
+// engine is a pure function of (state, inputs) -> (state, actions),
+// which is what makes it safe to run inside a V8 isolate and testable
+// against recorded fixtures without any broker/network dependency.
+
+export interface SwingSnapshot {
+  hasRange: boolean;
+  hasAvg: boolean;
+  low: number;
+  high: number;
+  avg: number;
+  computedTs: number;
+}
+
+export interface FlatTrendInfo {
+  computed: boolean;
+  isFlat: boolean;
+  recurringHigh: number;
+  computedTs: number;
+}
+
+export interface SentimentCacheEntry {
+  score: number;
+  headline: string;
+  seenHeadlines: Set<string>;
+}
+
+export interface SymbolState {
+  priceHistory: Array<[number, number]>; // [ts, price], append-only, trimmed
+  lastRecordedSourceTs: number;
+  lastTradeTs: number;
+  lastResearchTs: number;
+  sentiment: SentimentCacheEntry;
+  swingSnapshot: SwingSnapshot;
+  flatTrend: FlatTrendInfo;
+  weeklyTrend: "" | "up" | "down" | "flat";
+  weeklyTrendTs: number;
+  yearlyTrend: "" | "up" | "down" | "flat";
+  yearlyTrendTs: number;
+  yearlyHadBigDip: boolean;
+  openTradeTs: number | null; // null = not currently holding
+  openTradePeak: number;
+  lastBuyNudgeTs: number;
+  lastStatusTs: number;
+}
+
+export function newSymbolState(): SymbolState {
+  return {
+    priceHistory: [],
+    lastRecordedSourceTs: 0,
+    lastTradeTs: 0,
+    lastResearchTs: 0,
+    sentiment: { score: 0, headline: "", seenHeadlines: new Set() },
+    swingSnapshot: { hasRange: false, hasAvg: false, low: 0, high: 0, avg: 0, computedTs: 0 },
+    flatTrend: { computed: false, isFlat: false, recurringHigh: 0, computedTs: 0 },
+    weeklyTrend: "",
+    weeklyTrendTs: 0,
+    yearlyTrend: "",
+    yearlyTrendTs: 0,
+    yearlyHadBigDip: false,
+    openTradeTs: null,
+    openTradePeak: 0,
+    lastBuyNudgeTs: 0,
+    lastStatusTs: 0,
+  };
+}
+
+// Everything evaluate() needs per-tick that ISN'T per-symbol state --
+// mirrors the parameters/captured context at the top of the C++
+// evaluate() function.
+export interface TickInput {
+  symbol: string;
+  livePrice: number;
+  nowTs: number; // unix seconds
+  anchor: Quote | null; // MarketCache::anchorQuote() equivalent
+  dataStale: boolean; // MarketCache::isStale()
+  remoteBroker: boolean; // true for a real Alpaca-style broker
+}

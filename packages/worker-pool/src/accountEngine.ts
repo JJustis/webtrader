@@ -1,0 +1,641 @@
+import { Account, Bar, ManualOverrideEntry, NewsItem, Order, OrderSide, StrategySettings } from "@cpptrader/shared";
+import {
+  AccountRiskManager,
+  AccountRiskState,
+  DiscoveryDeps,
+  EvaluateDeps,
+  GeneticTuner,
+  GeneticTunerState,
+  LocalBroker,
+  MarketDataPort,
+  SymbolState,
+  cachedSwingSnapshot,
+  evaluate,
+  handleManualOverride,
+  maybeDiscover,
+  maybeDiscoverVolatile,
+  maybeRefreshWeeklyTrend,
+  newSymbolState,
+  scoreHeadlines,
+} from "@cpptrader/strategy-engine";
+import { AlpacaAdapter, AlpacaNoSharesError } from "@cpptrader/broker-adapter";
+import type { MarketDetailKind, SymbolViewMessage } from "./protocol.js";
+
+export type StrategyVariant = "paper_mirror" | "live_mirror" | "yahoo_only";
+
+// A quote whose last real trade is older than this means the market is
+// closed (or the symbol is not trading): no orders are placed or filled.
+export const MARKET_CLOSED_AFTER_SEC = 180;
+const MAX_WATCHED_SYMBOLS = 30;
+
+interface PendingMirror {
+  id: string;
+  symbol: string;
+  side: OrderSide;
+  shares: number;
+}
+
+// A mirror submission that hit AlpacaNoSharesError -- Alpaca could not
+// see the shares yet (the mirrored BUY was still filling). Queued for
+// automatic retry with backoff instead of flagging the mirror broken,
+// so this transient race never pauses trading on its own.
+interface MirrorRetry {
+  symbol: string;
+  side: OrderSide;
+  shares: number;
+  firstAttemptTs: number; // ms, Date.now() clock
+  lastAttemptTs: number;
+  attempts: number;
+}
+
+// Everything needed to resume an account after a restart. Plain JSON.
+export interface EngineState {
+  account: Account;
+  openSymbols: string[];
+  trades: Record<string, { openTradeTs: number | null; openTradePeak: number; lastTradeTs: number; pnl: number }>;
+  lastPrices: Record<string, number>;
+  risk: AccountRiskState;
+  tuner: GeneticTunerState;
+  pendingMirrors: PendingMirror[];
+  mirrorWarning: string | null;
+  mirrorRetries?: MirrorRetry[]; // optional so older saved states load as-is
+  overrides?: Record<string, ManualOverrideEntry>; // the user's own prices per symbol
+}
+
+export interface AccountEngineConfig {
+  variant: StrategyVariant;
+  startingCash: number;
+  settings: StrategySettings;
+  market: MarketDataPort;
+  // Only set for paper_mirror/live_mirror. null means nothing is mirrored.
+  mirrorAdapter: AlpacaAdapter | null;
+  // Read-only quote source for the "Alpaca Live" display column.
+  displayQuoteAdapter: AlpacaAdapter | null;
+  manualOverrides: Map<string, ManualOverrideEntry>;
+  savedState?: EngineState | null;
+  log: (msg: string) => void;
+}
+
+// One instance per account, running inside that account's worker thread.
+// Owns the local broker, tuner, risk manager and per-symbol state.
+export class AccountEngine {
+  readonly broker: LocalBroker;
+  readonly tuner = new GeneticTuner();
+  readonly risk = new AccountRiskManager();
+  private symbolStates = new Map<string, SymbolState>();
+  private openSymbols = new Set<string>();
+  private processStartTs = Date.now() / 1000;
+  private alpacaLiveQuotes = new Map<string, number>();
+  private lastPrices = new Map<string, number>();
+  private lastQuotes = new Map<string, { price: number; change: number; pct: number; fetchedAt: number; marketTs: number }>();
+  private closedMarkets = new Set<string>();
+  private tradePnl = new Map<string, number>(); // realized P&L of the position currently open
+  private pendingMirrors: PendingMirror[] = [];
+  private mirrorRetries: MirrorRetry[] = [];
+  private inFlightMirrors = new Set<Promise<void>>();
+  private mirrorWarningText: string | null = null;
+  // How long a queued mirror retry keeps trying before declaring the
+  // mirror genuinely broken (which pauses buys until trading is
+  // toggled off and on).
+  private static readonly MIRROR_RETRY_GIVE_UP_MS = 10 * 60_000;
+  private lastDiscoverTs = 0;
+  private lastVolatileDiscoverTs = 0;
+  private lastLogByKey = new Map<string, string>();
+  private lastEquitySampleTs = 0;
+  private flatTrendBarsCache = new Map<string, { bars: Bar[]; fetchedTs: number }>();
+  private static readonly EQUITY_SAMPLE_INTERVAL_SEC = 30.0;
+
+  constructor(private config: AccountEngineConfig) {
+    const mirror = config.mirrorAdapter;
+    const mirrorFill = mirror
+      ? (symbol: string, side: OrderSide, shares: number) => {
+          const sent: Promise<void> = this.sendMirror(mirror, symbol, side, shares)
+            .catch((e) => this.flagMirror(`${side} ${shares} ${symbol} was not accepted by Alpaca: ${(e as Error).message}`))
+            .finally(() => this.inFlightMirrors.delete(sent));
+          this.inFlightMirrors.add(sent);
+        }
+      : undefined;
+    this.broker = new LocalBroker(config.startingCash, mirrorFill);
+    this.broker.buyGate = (symbol, shares, price) => this.refusalReason(symbol, shares, price);
+    this.broker.onFill = (order) => this.handleFill(order);
+    if (config.savedState) this.restore(config.savedState);
+    if (!config.settings.enabled) this.broker.cancelAll();
+  }
+
+  get account(): Account {
+    return this.broker.account;
+  }
+
+  get mirrorWarning(): string | null {
+    return this.mirrorWarningText;
+  }
+
+  private restore(state: EngineState): void {
+    this.broker.account = state.account;
+    for (const symbol of state.openSymbols) this.openSymbol(symbol);
+    for (const [symbol, trade] of Object.entries(state.trades)) {
+      const s = this.symbolStates.get(symbol);
+      if (!s) continue;
+      s.openTradeTs = trade.openTradeTs;
+      s.openTradePeak = trade.openTradePeak;
+      s.lastTradeTs = trade.lastTradeTs;
+      if (trade.pnl) this.tradePnl.set(symbol, trade.pnl);
+    }
+    this.lastPrices = new Map(Object.entries(state.lastPrices));
+    this.risk.restore(state.risk);
+    this.tuner.restore(state.tuner);
+    this.pendingMirrors = state.pendingMirrors;
+    this.mirrorRetries = state.mirrorRetries ?? [];
+    this.mirrorWarningText = state.mirrorWarning;
+    for (const [symbol, o] of Object.entries(state.overrides ?? {})) this.config.manualOverrides.set(symbol, o);
+  }
+
+  exportState(): EngineState {
+    this.broker.trimOrders();
+    const trades: EngineState["trades"] = {};
+    for (const symbol of this.openSymbols) {
+      const s = this.symbolStates.get(symbol)!;
+      trades[symbol] = {
+        openTradeTs: s.openTradeTs,
+        openTradePeak: s.openTradePeak,
+        lastTradeTs: s.lastTradeTs,
+        pnl: this.tradePnl.get(symbol) ?? 0,
+      };
+    }
+    return {
+      account: this.broker.account,
+      openSymbols: this.listOpenSymbols(),
+      trades,
+      lastPrices: Object.fromEntries(this.lastPrices),
+      risk: this.risk.exportState(),
+      tuner: this.tuner.exportState(),
+      pendingMirrors: this.pendingMirrors,
+      mirrorRetries: this.mirrorRetries,
+      mirrorWarning: this.mirrorWarningText,
+      overrides: this.listOverrides(),
+    };
+  }
+
+  // Waits for orders still on their way to Alpaca, so they are not lost on stop.
+  async flushMirrors(): Promise<void> {
+    await Promise.all(this.inFlightMirrors);
+  }
+
+  private flagMirror(message: string): void {
+    this.mirrorWarningText = `${message}. New buys are paused; check Alpaca, then turn trading off and on.`;
+    this.broker.cancelBuys();
+    this.config.log(`MIRROR PROBLEM: ${message}`);
+  }
+
+  // Submits one mirrored fill. A SELL can race the mirrored BUY that funds
+  // it: Alpaca may not see the position yet, which is a transient
+  // "no shares" reply, not a broken mirror. That case is queued for
+  // automatic retry (see retryPendingMirrors) instead of pausing
+  // trading -- only a genuine Alpaca rejection or the retry window
+  // expiring flags the mirror.
+  private async sendMirror(mirror: AlpacaAdapter, symbol: string, side: OrderSide, shares: number): Promise<void> {
+    try {
+      const id = await mirror.submitMarket(symbol, side, shares);
+      this.pendingMirrors.push({ id, symbol, side, shares });
+    } catch (e) {
+      if (e instanceof AlpacaNoSharesError) {
+        this.queueMirrorRetry(symbol, side, shares);
+        return;
+      }
+      throw e;
+    }
+  }
+
+  private queueMirrorRetry(symbol: string, side: OrderSide, shares: number): void {
+    const now = Date.now();
+    const existing = this.mirrorRetries.find((r) => r.symbol === symbol && r.side === side);
+    if (existing) {
+      existing.shares += shares; // total still owed to Alpaca; the adapter clamps to shares actually held
+      existing.lastAttemptTs = now;
+      return;
+    }
+    this.mirrorRetries.push({ symbol, side, shares, firstAttemptTs: now, lastAttemptTs: now, attempts: 0 });
+    this.config.log(
+      `${side} ${shares} ${symbol}: Alpaca does not see the shares yet (the mirrored BUY may still be filling) -- retrying the mirror automatically`
+    );
+  }
+
+  // Retries queued mirror submissions with a growing backoff until
+  // Alpaca can see the shares, or the give-up window elapses. Runs
+  // every tick from checkMirrors.
+  private async retryPendingMirrors(): Promise<void> {
+    const adapter = this.config.mirrorAdapter;
+    if (!adapter || this.mirrorRetries.length === 0) return;
+    const now = Date.now();
+    for (const r of [...this.mirrorRetries]) {
+      const backoffMs = Math.min(60_000, 5_000 * 2 ** r.attempts);
+      if (now - r.lastAttemptTs < backoffMs) continue;
+      if (now - r.firstAttemptTs > AccountEngine.MIRROR_RETRY_GIVE_UP_MS) {
+        this.mirrorRetries = this.mirrorRetries.filter((x) => x !== r);
+        this.flagMirror(
+          `SELL ${r.shares} ${r.symbol} never made it to Alpaca (no shares seen for ${Math.round(AccountEngine.MIRROR_RETRY_GIVE_UP_MS / 1000)}s)`
+        );
+        continue;
+      }
+      r.attempts++;
+      r.lastAttemptTs = now;
+      try {
+        const id = await adapter.submitMarket(r.symbol, r.side, r.shares);
+        this.pendingMirrors.push({ id, symbol: r.symbol, side: r.side, shares: r.shares });
+        this.mirrorRetries = this.mirrorRetries.filter((x) => x !== r);
+        this.config.log(
+          `RECOVERED: ${r.side} ${r.shares} ${r.symbol} reached Alpaca after ${r.attempts} automatic ${r.attempts === 1 ? "retry" : "retries"}`
+        );
+      } catch (e) {
+        if (e instanceof AlpacaNoSharesError) continue; // still waiting -- next tick
+        this.mirrorRetries = this.mirrorRetries.filter((x) => x !== r);
+        this.flagMirror(`${r.side} ${r.shares} ${r.symbol} was not accepted by Alpaca: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  async checkMirrors(): Promise<void> {
+    await this.retryPendingMirrors();
+    const adapter = this.config.mirrorAdapter;
+    if (!adapter) return;
+    for (const m of [...this.pendingMirrors]) {
+      let status: string;
+      try {
+        status = await adapter.fetchOrderStatus(m.id);
+      } catch {
+        continue; // try again next tick
+      }
+      if (!["filled", "rejected", "canceled", "expired"].includes(status)) continue;
+      this.pendingMirrors = this.pendingMirrors.filter((p) => p.id !== m.id);
+      if (status !== "filled") this.flagMirror(`${m.side} ${m.shares} ${m.symbol} ended as "${status}" on Alpaca`);
+    }
+  }
+
+  private refusalReason(symbol: string, shares: number, price: number): string | null {
+    if (this.mirrorWarningText) return "Alpaca does not match this account";
+    if (this.risk.killSwitchActive()) return "daily loss limit reached";
+    const held = this.broker.position(symbol).shares;
+    if (this.risk.exceedsSymbolExposure(held * price, shares * price, this.equity())) {
+      return "too large a share of the account for one symbol";
+    }
+    if (this.risk.isDuplicateOrder(symbol, "BUY", price)) return "duplicate order";
+    if (!this.risk.allowTrade()) return "too many orders in the last minute";
+    this.risk.recordOrderPlacement(symbol, "BUY", price);
+    return null;
+  }
+
+  private handleFill(order: Order): void {
+    this.config.log(`FILLED ${order.side} ${order.shares} ${order.symbol} @ $${order.filled_price.toFixed(2)}`);
+    if (order.side !== "SELL") return;
+    this.risk.recordRealizedPnl(order.pnl);
+    const pnl = (this.tradePnl.get(order.symbol) ?? 0) + order.pnl;
+    if (this.broker.position(order.symbol).shares === 0) {
+      this.tuner.recordTrade(pnl);
+      this.tradePnl.delete(order.symbol);
+      const s = this.symbolStates.get(order.symbol);
+      if (s) {
+        s.openTradeTs = null;
+        s.openTradePeak = 0;
+      }
+    } else {
+      this.tradePnl.set(order.symbol, pnl);
+    }
+    if (this.risk.killSwitchActive()) this.broker.cancelBuys();
+  }
+
+  // Cash plus positions at the last seen price (average cost until one is seen).
+  equity(): number {
+    const prices: Record<string, number> = {};
+    for (const [symbol, pos] of Object.entries(this.broker.account.positions)) {
+      prices[symbol] = this.lastPrices.get(symbol) ?? pos.avg_price;
+    }
+    return this.broker.equity(prices);
+  }
+
+  maybeSampleEquity(nowTs: number): { ts: number; equity: number; realizedPnl: number } | null {
+    if (nowTs - this.lastEquitySampleTs < AccountEngine.EQUITY_SAMPLE_INTERVAL_SEC) return null;
+    this.lastEquitySampleTs = nowTs;
+    return { ts: nowTs, equity: this.equity(), realizedPnl: this.broker.account.realized_pnl };
+  }
+
+  openSymbol(symbol: string): void {
+    if (this.openSymbols.has(symbol)) return;
+    if (this.openSymbols.size >= MAX_WATCHED_SYMBOLS) {
+      this.config.log(`not watching ${symbol}: already watching ${MAX_WATCHED_SYMBOLS} symbols`);
+      return;
+    }
+    this.openSymbols.add(symbol);
+    // Discovery may already have scored this symbol; keep that.
+    if (!this.symbolStates.has(symbol)) this.symbolStates.set(symbol, newSymbolState());
+  }
+
+  listOverrides(): Record<string, ManualOverrideEntry> {
+    return Object.fromEntries(this.config.manualOverrides);
+  }
+
+  // The user's own buy/sell prices for a symbol; null goes back to the
+  // automatic strategy. Waiting orders are replaced either way.
+  setOverride(symbol: string, override: ManualOverrideEntry | null): void {
+    if (override) {
+      this.openSymbol(symbol);
+      if (!this.openSymbols.has(symbol)) return;
+      this.config.manualOverrides.set(symbol, override);
+    } else {
+      this.config.manualOverrides.delete(symbol);
+    }
+    this.cancelOrders(symbol);
+    this.lastLogByKey.delete(symbol);
+    this.config.log(
+      override
+        ? `${symbol}: your prices set -- buy at ${override.buy_price ?? "-"}, sell at ${override.sell_price ?? "-"}`
+        : `${symbol}: back to the automatic strategy`
+    );
+  }
+
+  // Sells the whole position at the market price. Also drops the user's
+  // prices for it, which would otherwise buy straight back in.
+  sellNow(symbol: string, nowTs: number): void {
+    const shares = this.broker.account.positions[symbol]?.shares ?? 0;
+    if (shares <= 0) return this.config.log(`${symbol}: no shares to sell`);
+    if (this.closedMarkets.has(symbol)) return this.config.log(`${symbol}: cannot sell now, the market is closed`);
+    this.config.manualOverrides.delete(symbol);
+    this.cancelOrders(symbol);
+    this.broker.submitMarket(symbol, "SELL", shares, "sell now", nowTs);
+    const state = this.symbolStates.get(symbol);
+    if (state) state.lastTradeTs = nowTs;
+    this.config.log(`${symbol}: selling ${shares} shares now`);
+  }
+
+  private cancelOrders(symbol: string): void {
+    for (const o of this.broker.account.orders) {
+      if (o.symbol === symbol) this.broker.cancel(o.id);
+    }
+  }
+
+  closeSymbol(symbol: string): void {
+    if ((this.broker.account.positions[symbol]?.shares ?? 0) !== 0) {
+      this.config.log(`cannot remove ${symbol} while holding shares of it`);
+      return;
+    }
+    this.cancelOrders(symbol);
+    this.config.manualOverrides.delete(symbol);
+    this.openSymbols.delete(symbol);
+    this.symbolStates.delete(symbol);
+    this.closedMarkets.delete(symbol);
+    this.lastPrices.delete(symbol);
+    this.lastQuotes.delete(symbol);
+  }
+
+  updateSettings(settings: StrategySettings): void {
+    const wasEnabled = this.config.settings.enabled;
+    this.config.settings = settings;
+    if (!settings.enabled) this.broker.cancelAll();
+    else if (!wasEnabled) this.mirrorWarningText = null;
+    this.config.log(`settings updated -- trading ${settings.enabled ? "ON" : "OFF"}`);
+  }
+
+  listOpenSymbols(): string[] {
+    return Array.from(this.openSymbols);
+  }
+
+  listClosedMarkets(): string[] {
+    return Array.from(this.closedMarkets);
+  }
+
+  getAlpacaLiveQuote(symbol: string): number | undefined {
+    return this.alpacaLiveQuotes.get(symbol);
+  }
+
+  getLastPrice(symbol: string): number | undefined {
+    return this.lastPrices.get(symbol);
+  }
+
+  // Read-only per-symbol data for the stock tabs. Mirrors what the
+  // desktop client shows on its per-symbol detail screen.
+  symbolViews(nowTs: number): Record<string, SymbolViewMessage> {
+    const genome = this.tuner.current();
+    const gaState = this.tuner.exportState();
+    const out: Record<string, SymbolViewMessage> = {};
+    for (const symbol of this.openSymbols) {
+      const state = this.symbolStates.get(symbol);
+      if (!state) continue;
+      const q = this.lastQuotes.get(symbol);
+      const pos = this.broker.account.positions[symbol] ?? { shares: 0, avg_price: 0 };
+      const snap = cachedSwingSnapshot(state, nowTs, this.config.settings.swing_window_sec);
+      const cooldownSec = genome.cooldown_sec * (1.0 - 0.8 * this.config.settings.aggressiveness);
+      out[symbol] = {
+        lastPrice: q?.price ?? this.lastPrices.get(symbol) ?? 0,
+        change: q?.change ?? 0,
+        pct: q?.pct ?? 0,
+        dataStale: q ? nowTs - q.fetchedAt > 90.0 : true,
+        closedMarket: this.closedMarkets.has(symbol),
+        swing: {
+          low: snap.low,
+          avg: snap.avg,
+          high: snap.high,
+          hasRange: snap.hasRange,
+        },
+        sentiment: { score: state.sentiment.score, headline: state.sentiment.headline },
+        weeklyTrend: state.weeklyTrend,
+        priceHistory: state.priceHistory.map(([ts, price]) => [ts, price]),
+        holding: {
+          shares: pos.shares,
+          avgPrice: pos.avg_price,
+          openTradeTs: state.openTradeTs,
+          peak: state.openTradePeak,
+        },
+        lastTradeTs: state.lastTradeTs,
+        cooldownSec,
+        profitLockDollars: this.config.settings.profit_lock_dollars,
+        tradingEnabled: this.config.settings.enabled,
+        ga: {
+          generation: gaState.generation,
+          population: gaState.population.length,
+          bufferPct: genome.buffer_pct * 100.0,
+          cooldownSec: genome.cooldown_sec,
+          momentumGuardPct: genome.momentum_guard_pct,
+          validationPnl: this.tuner.currentValidationFitness(),
+        },
+        override: this.config.manualOverrides.get(symbol) ?? null,
+      };
+    }
+    return out;
+  }
+
+  // Manual limit order from the stock tab.
+  submitManualOrder(symbol: string, side: OrderSide, shares: number, limitPrice: number, nowTs: number): void {
+    try {
+      this.broker.submitLimit(symbol, side, shares, limitPrice, `manual (${side.toLowerCase()} limit)`, nowTs);
+      this.config.log(`MANUAL ${side} ${shares} ${symbol} limit @ $${limitPrice.toFixed(2)}`);
+    } catch (e) {
+      this.config.log(`MANUAL ${side} failed ${symbol}: ${(e as Error).message}`);
+    }
+  }
+
+  resetTuner(): void {
+    this.tuner.reset();
+    this.config.log("GA manually reset");
+  }
+
+  // Lazy history/news for the stock tab sections.
+  async fetchMarketDetail(symbol: string, kind: MarketDetailKind): Promise<{ bars?: Bar[]; news?: NewsItem[] }> {
+    const market = this.config.market;
+    if (kind === "news") return { news: await market.news(symbol, 10) };
+    // Today's session as 5-minute bars -- an intraday companion to the
+    // live chart's 5-minute window, with the same fill markers on top.
+    if (kind === "1d") return { bars: await market.historyBars(symbol, "1d", "5m") };
+    if (kind === "20w") {
+      const bars = await market.historyBars(symbol, "6mo", "1wk");
+      return { bars: bars.slice(-20) };
+    }
+    if (kind === "1y") return { bars: await market.historyBars(symbol, "1y", "1d") };
+    return { bars: await market.historyBars(symbol, "max", "1wk") };
+  }
+
+  async refreshAlpacaLiveQuote(symbol: string): Promise<void> {
+    if (!this.config.displayQuoteAdapter) return;
+    try {
+      const price = await this.config.displayQuoteAdapter.fetchQuote(symbol);
+      if (price > 0) this.alpacaLiveQuotes.set(symbol, price);
+    } catch {
+      // Display only; keep the last known value.
+    }
+  }
+
+  // Logs a message only when it differs from the previous one for this key,
+  // so a condition that holds for hours does not flood the log.
+  private logOnChange(key: string, message: string): void {
+    const shape = message.replace(/[0-9.]+/g, "#");
+    if (this.lastLogByKey.get(key) === shape) return;
+    this.lastLogByKey.set(key, shape);
+    this.config.log(`${key}: ${message}`);
+  }
+
+  // One tick for one symbol: fill resting orders at the new price, then decide.
+  async tickSymbol(symbol: string, nowTs: number): Promise<boolean> {
+    const state = this.symbolStates.get(symbol);
+    if (!state) return false;
+
+    let quote;
+    try {
+      quote = await this.config.market.quote(symbol, "1d", "1m", false);
+    } catch (e) {
+      this.logOnChange(symbol, `quote fetch failed: ${(e as Error).message}`);
+      return false;
+    }
+    if (!(quote.price > 0)) return false;
+    this.lastPrices.set(symbol, quote.price);
+    this.lastQuotes.set(symbol, {
+      price: quote.price,
+      change: quote.change,
+      pct: quote.pct,
+      fetchedAt: quote.fetched_at,
+      marketTs: quote.market_timestamp,
+    });
+
+    if (nowTs - quote.market_timestamp > MARKET_CLOSED_AFTER_SEC) {
+      this.closedMarkets.add(symbol);
+      this.broker.process(symbol, 0, nowTs); // expires old orders, fills nothing
+      this.logOnChange(symbol, "market closed or no recent trades -- waiting");
+      return false;
+    }
+    this.closedMarkets.delete(symbol);
+    const dataStale = nowTs - quote.fetched_at > 90.0;
+    if (!dataStale) this.broker.process(symbol, quote.price, nowTs);
+    // The user's own prices apply even when automatic trading is off.
+    const override = this.config.manualOverrides.get(symbol);
+    if (override) {
+      if (dataStale) return false;
+      handleManualOverride(this.broker, symbol, quote.price, this.broker.position(symbol), override, nowTs, (msg) =>
+        this.logOnChange(symbol, msg)
+      );
+      return true;
+    }
+    if (!this.config.settings.enabled) return false;
+
+    const flatTrendBars = await this.getFlatTrendBarsIfDue(symbol, nowTs);
+    await maybeRefreshWeeklyTrend(state, symbol, this.config.market, nowTs, this.config.log);
+    await this.researchIfDue(state, symbol, nowTs);
+
+    const deps: EvaluateDeps = {
+      state,
+      settings: this.config.settings,
+      broker: this.broker,
+      risk: this.risk,
+      tuner: this.tuner,
+      symbol,
+      livePrice: quote.price,
+      nowTs,
+      dataStale,
+      processStartTs: this.processStartTs,
+      manualOverride: null,
+      flatTrendBars,
+      weeklyTrend: state.weeklyTrend,
+      openPositionCount: this.openPositionCount(symbol),
+      log: (msg) => this.logOnChange(symbol, msg),
+    };
+    return evaluate(deps);
+  }
+
+  private async researchIfDue(state: SymbolState, symbol: string, nowTs: number): Promise<void> {
+    if (nowTs - state.lastResearchTs < this.config.settings.research_sec) return;
+    state.lastResearchTs = nowTs;
+    try {
+      scoreHeadlines(state.sentiment, await this.config.market.news(symbol, 10));
+    } catch {
+      // News is optional; the score stays as it was.
+    }
+  }
+
+  // Held positions plus symbols with a buy already waiting, so several
+  // pending buys cannot overshoot max_positions.
+  private openPositionCount(excluding?: string): number {
+    const symbols = new Set<string>();
+    for (const [symbol, pos] of Object.entries(this.broker.account.positions)) {
+      if (pos.shares > 0) symbols.add(symbol);
+    }
+    for (const o of this.broker.account.orders) {
+      if (o.side === "BUY" && (o.status === "OPEN" || o.status === "SUBMITTING")) symbols.add(o.symbol);
+    }
+    if (excluding) symbols.delete(excluding);
+    return symbols.size;
+  }
+
+  private async getFlatTrendBarsIfDue(symbol: string, nowTs: number): Promise<Bar[] | null> {
+    const cached = this.flatTrendBarsCache.get(symbol);
+    if (cached && nowTs - cached.fetchedTs < 3600.0) return cached.bars;
+    try {
+      const bars = await this.config.market.historyBars(symbol, "5d", "1d");
+      this.flatTrendBarsCache.set(symbol, { bars, fetchedTs: nowTs });
+      return bars;
+    } catch {
+      return cached?.bars ?? null;
+    }
+  }
+
+  private discoveryDeps(nowTs: number): DiscoveryDeps {
+    return {
+      settings: this.config.settings,
+      market: this.config.market,
+      symbolStates: this.symbolStates,
+      openSymbols: () => new Set(this.openSymbols),
+      openPositionCount: () => this.openPositionCount(),
+      openSymbolCb: (symbol) => this.openSymbol(symbol),
+      nowTs,
+      log: this.config.log,
+    };
+  }
+
+  async runDiscovery(nowTs: number): Promise<void> {
+    if (!this.config.settings.enabled || nowTs - this.lastDiscoverTs < this.config.settings.discover_sec) return;
+    this.lastDiscoverTs = nowTs;
+    await maybeDiscover(this.discoveryDeps(nowTs));
+  }
+
+  async runDiscoveryVolatile(nowTs: number): Promise<void> {
+    const s = this.config.settings;
+    if (!s.enabled || nowTs - this.lastVolatileDiscoverTs < s.discover_volatile_sec) return;
+    this.lastVolatileDiscoverTs = nowTs;
+    await maybeDiscoverVolatile(this.discoveryDeps(nowTs));
+  }
+}

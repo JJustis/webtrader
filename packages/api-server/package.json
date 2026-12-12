@@ -1,0 +1,29 @@
+{
+  "name": "@cpptrader/api-server",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -b && node -e \"require('fs').cpSync('src/db/migrations','dist/db/migrations',{recursive:true})\"",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@cpptrader/broker-adapter": "*",
+    "@cpptrader/shared": "*",
+    "@cpptrader/worker-pool": "*",
+    "bcryptjs": "^2.4.3",
+    "express": "^4.21.1",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.13.0"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/express": "^4.17.21",
+    "@types/jsonwebtoken": "^9.0.7",
+    "@types/pg": "^8.11.10",
+    "@types/supertest": "^6.0.2",
+    "embedded-postgres": "^19.0.0-beta.20",
+    "supertest": "^7.0.0"
+  }
+}

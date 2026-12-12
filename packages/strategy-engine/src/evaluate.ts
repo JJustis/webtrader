@@ -1,0 +1,530 @@
+import { Quote, StrategySettings } from "@cpptrader/shared";
+import { SymbolState } from "./engineState.js";
+import { LocalBroker } from "./localBroker.js";
+import { AccountRiskManager } from "./accountRiskManager.js";
+import { GeneticTuner } from "./geneticTuner.js";
+import {
+  cachedSwingSnapshot,
+  recentMomentumPct,
+  recentRange120s,
+  recentRangeWindow,
+  recordPrice,
+  fastDropDetected,
+} from "./swingStats.js";
+import { classifyFlatTrend, confirmedDowntrend, FLAT_TREND_MAX_HOLD_SEC } from "./trends.js";
+import { isPanicLoss, hasPositionCapacity, hasSufficientCash } from "./riskManagerPure.js";
+import { handleManualOverride } from "./manualOverride.js";
+import { ManualOverrideEntry } from "@cpptrader/shared";
+
+// Faithful port of AutoTraderBot::evaluate() from autotrader_bot.cpp.
+// Orchestrates the full per-symbol per-tick decision loop: swing-range
+// buy/sell targeting, profit-lock, panic, trend-reversal trailing
+// stop, 300s "never sell at a loss" rule, take-profit, the 5-day
+// flat-trend override, and new-entry gating (sentiment/momentum/
+// weekly-trend/position-capacity). Discovery (maybeDiscover/
+// maybeDiscoverVolatile), research() dispatch, and weekly/yearly
+// trend REFRESH (the async fetch side) are deliberately NOT in this
+// module -- those belong at the isolate-scheduler layer (Phase 5),
+// which owns the actual MarketData HTTP calls; this module is pure
+// decision logic over already-fetched state.
+//
+// Simplification vs. the C++ original: `remoteBroker`/forced-market-
+// sell dedup/stale-cap-cancel guards that exist purely to coordinate
+// ASYNC broker order placement (Alpaca's real order book deciding
+// fills on its own schedule) are NOT ported here, since LocalBroker
+// decides fills synchronously and deterministically (see
+// localBroker.ts's header comment -- this is the PaperTrader3/4 fill
+// model the user explicitly chose for the web port). Those guards
+// existed specifically to handle races that cannot occur with a
+// synchronous local matching engine. Manual overrides (handled via
+// manualOverride.ts) ARE ported and checked first, same priority as
+// the original.
+
+export interface EvaluateDeps {
+  state: SymbolState;
+  settings: StrategySettings;
+  broker: LocalBroker;
+  risk: AccountRiskManager;
+  tuner: GeneticTuner;
+  symbol: string;
+  livePrice: number;
+  nowTs: number;
+  dataStale: boolean;
+  processStartTs: number;
+  manualOverride: ManualOverrideEntry | null;
+  flatTrendBars: { o: number; h: number; l: number; c: number; t: number; v: number }[] | null; // already-fetched 5d/1d bars, or null if not available/refreshed yet
+  weeklyTrend: "" | "up" | "down" | "flat";
+  openPositionCount: number;
+  log: (msg: string) => void;
+}
+
+const START_UP_GRACE_SEC = 900.0;
+const MIN_HOLD_SEC = 300.0;
+const MIN_HOLD_STARTUP_SEC = 600.0;
+// The buy target is anchored to the lowest price actually traded in this
+// window, independent of the (configurable, up to one-hour) swing window.
+const BUY_LOW_WINDOW_SEC = 300.0;
+
+function effectiveCooldown(tuner: GeneticTuner, aggressiveness: number): number {
+  return tuner.current().cooldown_sec * (1.0 - 0.8 * aggressiveness);
+}
+function swingBufferPct(tuner: GeneticTuner, aggressiveness: number): number {
+  return tuner.current().buffer_pct * (1.0 - 0.5 * aggressiveness);
+}
+function effectiveMomentumGuard(tuner: GeneticTuner): number {
+  return tuner.current().momentum_guard_pct;
+}
+function minBuySentiment(aggressiveness: number): number {
+  return aggressiveness < 0.6 ? 0 : -3;
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100.0) / 100.0;
+}
+
+// Returns true if a real order was placed (BUY or SELL), for the
+// caller (isolate scheduler) to know whether to re-poll/re-render.
+export function evaluate(deps: EvaluateDeps): boolean {
+  const { state, settings, broker, risk, tuner, symbol, nowTs, dataStale, processStartTs, log } = deps;
+  let livePrice = deps.livePrice;
+
+  if (!settings.enabled || livePrice <= 0) return false;
+
+  // Manual override replaces the strategy's own decision for this
+  // symbol entirely -- checked before any of the normal swing/
+  // staleness/sentiment logic below, same priority as the original.
+  if (deps.manualOverride) {
+    const pos = broker.position(symbol);
+    handleManualOverride(broker, symbol, livePrice, pos, deps.manualOverride, nowTs, log);
+    return true;
+  }
+
+  // Simplified anchor handling vs. the C++ remoteBroker branch: this
+  // engine always trusts `livePrice` as the tradeable price (no
+  // separate bid/ask split), since LocalBroker's synchronous matching
+  // doesn't need the real-ask-vs-bid distinction that exists purely to
+  // keep a remote broker's forced market exit from firing on an
+  // unreachable price.
+  const buyTriggerPrice = livePrice;
+  const sellTriggerPrice = livePrice;
+
+  if (dataStale) log("data stale -- exits still allowed, no new entries");
+
+  if (!dataStale) {
+    recordPrice(state, livePrice, nowTs, settings.swing_window_sec);
+  }
+
+  const pos = broker.position(symbol);
+
+  // Short-cover safety net -- see localBroker.ts: this engine's own
+  // SELL clamp makes a short structurally impossible, but kept as a
+  // defensive mirror of the C++ original's "it needs to be impossible"
+  // philosophy in case a future change reintroduces a path to one.
+  if (pos.shares < 0) {
+    try {
+      broker.submitMarket(symbol, "BUY", -pos.shares, "cover short", nowTs);
+      log(`COVER SHORT: BUY ${-pos.shares} ${symbol} (should never have been short -- closing immediately)`);
+    } catch (e) {
+      log(`COVER SHORT failed ${symbol}: ${(e as Error).message}`);
+    }
+    return true;
+  }
+
+  const snap = cachedSwingSnapshot(state, nowTs, settings.swing_window_sec);
+  const haveHigh = snap.hasRange;
+  const haveAvg = snap.hasAvg;
+  const swingLow = snap.low;
+  const swingHigh = snap.high;
+  const swingAvg = snap.avg;
+
+  if (pos.shares > 0) {
+    return evaluateHolding(deps, pos, swingHigh, haveHigh);
+  }
+
+  // Flat -- cooldown only throttles NEW entries.
+  const lastTradeTs = state.lastTradeTs;
+  if (nowTs - lastTradeTs < effectiveCooldown(tuner, settings.aggressiveness)) {
+    log("no buy: on cooldown");
+    return false;
+  }
+
+  const weeklyOk = deps.weeklyTrend !== "down" || confirmedDowntrend(deps.weeklyTrend);
+  const minSentiment = minBuySentiment(settings.aggressiveness);
+  const momentum = recentMomentumPct(state, nowTs);
+  const momentumOk = momentum <= effectiveMomentumGuard(tuner);
+
+  if (
+    !dataStale &&
+    state.sentiment.score >= minSentiment &&
+    hasPositionCapacity(deps.openPositionCount, settings.max_positions) &&
+    haveAvg &&
+    momentumOk &&
+    weeklyOk
+  ) {
+    return buyLow(deps, buyTriggerPrice, swingAvg, state.sentiment.score, haveHigh ? swingLow : 0.0, swingHigh, haveHigh);
+  }
+
+  const reasons: string[] = [];
+  if (dataStale) reasons.push("data stale, no new entries");
+  if (state.sentiment.score < minSentiment) reasons.push(`sentiment ${state.sentiment.score}`);
+  if (!hasPositionCapacity(deps.openPositionCount, settings.max_positions)) reasons.push("max positions reached");
+  if (!haveAvg) reasons.push("not enough swing history");
+  if (!momentumOk) reasons.push(`already climbing (${momentum >= 0 ? "+" : ""}${momentum.toFixed(2)}% last 20s)`);
+  if (!weeklyOk) reasons.push("20-week trend is down");
+  log(`no buy: ${reasons.join(", ")}`);
+  return false;
+}
+
+function evaluateHolding(
+  deps: EvaluateDeps,
+  pos: { shares: number; avg_price: number },
+  swingHigh: number,
+  haveHigh: boolean
+): boolean {
+  const { state, settings, broker, risk, tuner, symbol, nowTs, log } = deps;
+  const sellPrice = deps.livePrice;
+  const unrealized = (sellPrice - pos.avg_price) * pos.shares;
+
+  const tradeOpenedTs = state.openTradeTs ?? nowTs;
+  const peak = Math.max(state.openTradePeak, sellPrice);
+  state.openTradePeak = peak;
+  if (state.openTradeTs === null) state.openTradeTs = nowTs;
+
+  const tradeAge = nowTs - tradeOpenedTs;
+  const tooYoung = tradeAge < settings.min_loss_exit_age_sec;
+
+  // 1. Profit target. The limit is the lowest price that still earns the
+  // target, so a small dip does not leave the order unfilled and it never
+  // sells for less than asked.
+  if (unrealized >= settings.profit_lock_dollars) {
+    const floor = Math.min(sellPrice, pos.avg_price + settings.profit_lock_dollars / pos.shares);
+    sellAll(deps, floor, pos, `profit target $${settings.profit_lock_dollars.toFixed(2)}`);
+    return true;
+  }
+
+  // 2. Confirmed-downtrend exit.
+  if (
+    confirmedDowntrend(deps.weeklyTrend) &&
+    sellPrice >= pos.avg_price * (1.0 + settings.downtrend_sell_rise_pct / 100.0)
+  ) {
+    sellAll(
+      deps,
+      sellPrice,
+      pos,
+      `confirmed-downtrend exit +${settings.downtrend_sell_rise_pct.toFixed(1)}% rise (20wk down)`
+    );
+    return true;
+  }
+
+  // 3. Aged profit-take.
+  if (!tooYoung && unrealized >= settings.aged_profit_take_dollars) {
+    sellAll(deps, sellPrice, pos, `aged profit-take +$${unrealized.toFixed(2)} (${tradeAge.toFixed(0)}s old)`);
+    return true;
+  }
+
+  // 4. Fast-drop panic (only completes green -- see the green-sell rule).
+  const { detected, dropDollars } = fastDropDetected(
+    state,
+    sellPrice,
+    pos.shares,
+    nowTs,
+    settings.fast_drop_window_sec,
+    settings.fast_drop_dollars
+  );
+  if (detected && sellPrice > pos.avg_price) {
+    sellAll(deps, sellPrice, pos, `fast drop panic -- lost $${dropDollars.toFixed(2)} in the last ${settings.fast_drop_window_sec.toFixed(0)}s`, true);
+    return true;
+  }
+
+  // 5. Trend-reversal trailing stop.
+  const peakGain = (peak - pos.avg_price) * pos.shares;
+  if (peakGain >= settings.trend_reversal_arm_dollars) {
+    const retraceDollars = (peak - sellPrice) * pos.shares;
+    const retracePct = ((peak - sellPrice) / peak) * 100.0;
+    if (
+      sellPrice > pos.avg_price &&
+      (retraceDollars >= settings.trend_reversal_dollars || retracePct >= settings.trend_reversal_pct)
+    ) {
+      sellAll(
+        deps,
+        sellPrice,
+        pos,
+        `trend reversal -- retraced $${retraceDollars.toFixed(2)} (${retracePct.toFixed(2)}%) off peak $${peak.toFixed(2)}`
+      );
+      return true;
+    }
+  }
+
+  const pct = ((sellPrice - pos.avg_price) / pos.avg_price) * 100.0;
+
+  // 6. Hard panic circuit-breaker -- only ever exits in profit. Every
+  // completed sell must be green, so a deep loss is held rather than
+  // dumped at a loss (the green trailing stop protects it once it
+  // recovers). Kept explicit to document the rule.
+  if (isPanicLoss(pct, unrealized, settings.panic_loss_pct, settings.panic_loss_dollars) && sellPrice > pos.avg_price) {
+    sellAll(deps, sellPrice, pos, `panic sell ${pct >= 0 ? "+" : ""}${pct.toFixed(2)}% (${unrealized >= 0 ? "+" : ""}${unrealized.toFixed(2)})`, true);
+    return true;
+  }
+
+  // 7. Never sell at a loss -- not while young, and not after the 300s
+  // mark either: a SELL only completes green, so a losing position keeps
+  // resting (or keeps waiting) until the price recovers above cost.
+  if (pct < 0) {
+    if (tooYoung) {
+      log(
+        `holding a ${pct >= 0 ? "+" : ""}${pct.toFixed(2)}% loss -- too young to exit (${tradeAge.toFixed(0)}s/${settings.min_loss_exit_age_sec.toFixed(0)}s)`
+      );
+    } else if (peak > pos.avg_price) {
+      restingForcedSell(deps, pos, round2(peak), "autobot (300s stale, peak exit)");
+      log(`300s stale at ${pct.toFixed(2)}% -- resting sell at best price seen ($${peak.toFixed(2)}) instead of dumping at live ($${sellPrice.toFixed(2)})`);
+    } else {
+      log(`holding a ${pct.toFixed(2)}% loss -- sells only complete green, waiting for price to recover above $${pos.avg_price.toFixed(2)}`);
+    }
+    return false;
+  }
+
+  // 8. Take-profit.
+  if (pct >= settings.take_profit_pct) {
+    sellAll(deps, sellPrice, pos, `TP +${pct.toFixed(2)}%`);
+    return true;
+  }
+
+  const minHold = nowTs - deps.processStartTs < START_UP_GRACE_SEC ? MIN_HOLD_STARTUP_SEC : MIN_HOLD_SEC;
+  const heldLongEnough = tradeAge >= minHold;
+
+  // 9. 5-day flat-trend override.
+  const flatInfo = deps.flatTrendBars ? classifyFlatTrend(deps.flatTrendBars) : null;
+  if (flatInfo && flatInfo.isFlat && flatInfo.recurringHigh > pos.avg_price) {
+    if (tradeAge < FLAT_TREND_MAX_HOLD_SEC) {
+      if (heldLongEnough) {
+        sellHigh(deps, pos, flatInfo.recurringHigh);
+      } else {
+        log(`flat 5-day trend -- waiting out min hold before targeting recurring high $${flatInfo.recurringHigh}`);
+      }
+    } else if (haveHigh && heldLongEnough) {
+      sellHigh(deps, pos, swingHigh);
+    }
+    return false;
+  }
+
+  if (!heldLongEnough) {
+    log(`holding -- minimum hold not reached yet (${tradeAge.toFixed(0)}s/${minHold.toFixed(0)}s)`);
+    return false;
+  }
+  if (haveHigh) {
+    sellHigh(deps, pos, swingHigh);
+  } else {
+    log("holding, not enough swing history for a sell target yet");
+  }
+  return false;
+}
+
+function restingForcedSell(
+  deps: EvaluateDeps,
+  pos: { shares: number; avg_price: number },
+  target: number,
+  note: string
+): void {
+  const { broker, symbol, nowTs } = deps;
+  // Standing-order drift check: only replace if the existing resting
+  // sell differs from the new target by >= 2%.
+  const existing = standingAutobotOrder(deps, "SELL");
+  let needsNew = true;
+  if (existing) {
+    const drift = Math.abs(target - existing.limit_price) / existing.limit_price;
+    needsNew = drift >= 0.02;
+    if (needsNew) broker.cancel(existing.id);
+  }
+  if (needsNew) {
+    try {
+      broker.submitLimit(symbol, "SELL", pos.shares, target, note, nowTs);
+    } catch (e) {
+      deps.log(`SELL failed ${symbol}: ${(e as Error).message}`);
+    }
+  }
+}
+
+function standingAutobotOrder(deps: EvaluateDeps, side: "BUY" | "SELL") {
+  for (const o of deps.broker.account.orders) {
+    if (
+      o.symbol === deps.symbol &&
+      o.side === side &&
+      o.limit_price > 0.0 &&
+      (o.status === "OPEN" || o.status === "SUBMITTING") &&
+      o.note.startsWith("autobot")
+    ) {
+      return o;
+    }
+  }
+  return null;
+}
+
+// Forced exit -- this engine's LocalBroker decides fills synchronously,
+// so (unlike the C++ original's remote-broker market-sell branches)
+// there's no async "forced market sell" dedup needed: cancel/replace
+// is unconditional and safe here.
+function sellAll(
+  deps: EvaluateDeps,
+  price: number,
+  pos: { shares: number; avg_price: number },
+  reason: string,
+  urgent = false // panic exits go to market: a limit at a falling price would never fill
+): void {
+  const { broker, symbol, nowTs, log } = deps;
+  const existing = standingAutobotOrder(deps, "SELL");
+  if (existing) broker.cancel(existing.id);
+  broker.cancelAutobotOrders(symbol);
+  try {
+    if (urgent) broker.submitMarket(symbol, "SELL", pos.shares, `autobot (${reason})`, nowTs);
+    else broker.submitLimit(symbol, "SELL", pos.shares, price, `autobot (${reason})`, nowTs);
+    deps.state.lastTradeTs = nowTs;
+    log(`SELL ${pos.shares} ${symbol} @ $${price.toFixed(2)} [${reason}]`);
+  } catch (e) {
+    log(`SELL failed ${symbol}: ${(e as Error).message}`);
+  }
+}
+
+function sellHigh(deps: EvaluateDeps, pos: { shares: number; avg_price: number }, swingHighIn: number): boolean {
+  const { state, settings, broker, symbol, nowTs, log } = deps;
+  let target = swingHighIn;
+  const tradeAge = state.openTradeTs !== null ? nowTs - state.openTradeTs : 0;
+  if (tradeAge >= settings.min_loss_exit_age_sec) {
+    const r = recentRange120s(state, nowTs);
+    if (r) target = r.high;
+  }
+  target = round2(target);
+  if (target <= pos.avg_price) return false;
+
+  const existing = standingAutobotOrder(deps, "SELL");
+  if (existing) {
+    const drift = Math.abs(target - existing.limit_price) / existing.limit_price;
+    if (drift < 0.02) return false;
+    broker.cancel(existing.id);
+  }
+
+  try {
+    broker.submitLimit(symbol, "SELL", pos.shares, target, "autobot (highball)", nowTs);
+    state.lastTradeTs = nowTs;
+    log(`SELL ${pos.shares} ${symbol} limit @ $${target.toFixed(2)} -- highball (swing high $${swingHighIn.toFixed(2)})`);
+    return true;
+  } catch (e) {
+    log(`SELL failed ${symbol}: ${(e as Error).message}`);
+    return false;
+  }
+}
+
+function buyLow(
+  deps: EvaluateDeps,
+  livePrice: number,
+  swingAvg: number,
+  sentiment: number,
+  swingLow5min: number,
+  swingHigh: number,
+  haveHigh: boolean
+): boolean {
+  const { state, settings, broker, tuner, symbol, nowTs, log } = deps;
+  // The buy target is the lowest price the stock actually traded at in the
+  // last 5 minutes -- a real, reachable price. The swing snapshot can span a
+  // configurable window (up to an hour), so its "low" may be a price the
+  // stock has not traded near for a long time and the BUY never fills.
+  // Anchor to a hard 5-minute window instead.
+  const range5min = recentRangeWindow(state, nowTs, BUY_LOW_WINDOW_SEC);
+  const have5min = range5min !== null;
+  const low5min = range5min?.low ?? 0;
+  const high5min = range5min?.high ?? 0;
+  const range120 = recentRange120s(state, nowTs);
+  const have120 = range120 !== null;
+  const low120 = range120?.low ?? 0;
+  const high120 = range120?.high ?? 0;
+
+  let useRelaxedFloor = false;
+  const standingBuy = standingAutobotOrder(deps, "BUY");
+  if (standingBuy && nowTs - standingBuy.created_ts >= 300.0) {
+    useRelaxedFloor = true;
+  }
+
+  let target: number;
+  if (useRelaxedFloor && have120) {
+    target = low120;
+  } else if (have5min) {
+    target = low5min;
+  } else if (swingLow5min > 0) {
+    target = swingLow5min;
+  } else {
+    target = swingAvg * (1.0 - swingBufferPct(tuner, settings.aggressiveness));
+  }
+  let cap = round2(target);
+
+  // Penny-chase.
+  if (!useRelaxedFloor && standingBuy) {
+    const lastNudge = state.lastBuyNudgeTs || standingBuy.created_ts;
+    if (nowTs - lastNudge >= 15.0 && standingBuy.limit_price >= cap - 0.001) {
+      const nudged = standingBuy.limit_price + 0.01;
+      const ceiling = haveHigh ? swingHigh : have5min ? high5min : have120 ? high120 : nudged;
+      if (nudged <= ceiling) {
+        cap = round2(nudged);
+        state.lastBuyNudgeTs = nowTs;
+      }
+    }
+  }
+
+  // Reachability guard. A target anchored to the real 5-minute low is
+  // reachable by definition (the stock traded there), so only guard
+  // computed targets that land below every price in the last 120s.
+  if (!have5min && have120 && cap < low120 * (1.0 - 0.001)) {
+    log(`skipping buy: computed cap $${cap.toFixed(2)} is well below the last 120s low $${low120.toFixed(2)} -- unreachable, not a real dip`);
+    return false;
+  }
+
+  // Loss-guaranteed / min-discount guards. Reference the same 5-minute
+  // window as the target when available, so a long (e.g. one-hour) swing
+  // window cannot drag the average down and make a normal entry look too
+  // expensive.
+  if (haveHigh) {
+    const MIN_ENTRY_DISCOUNT_PCT = 0.25;
+    const recentPrices = state.priceHistory
+      .filter(([ts]) => ts >= nowTs - BUY_LOW_WINDOW_SEC)
+      .map(([, p]) => p);
+    const refAvg =
+      recentPrices.length > 0 ? recentPrices.reduce((a, b) => a + b, 0) / recentPrices.length : swingAvg;
+    if (refAvg > 0.0 && cap >= refAvg * (1.0 - MIN_ENTRY_DISCOUNT_PCT / 100.0)) {
+      log(`skipping buy: low $${cap.toFixed(2)} is less than ${MIN_ENTRY_DISCOUNT_PCT.toFixed(2)}% below average $${refAvg.toFixed(2)}`);
+      return false;
+    }
+    if (swingHigh <= cap) {
+      log(`skipping buy: swing high $${swingHigh.toFixed(2)} is at or below cap $${cap.toFixed(2)} -- no room to sell for a gain`);
+      return false;
+    }
+  }
+
+  const shares = Math.floor(settings.trade_dollars / cap);
+  if (shares <= 0) return false;
+  const cost = shares * cap;
+
+  let committed = 0;
+  for (const o of broker.account.orders) {
+    if ((o.status === "OPEN" || o.status === "SUBMITTING") && o.side === "BUY") {
+      committed += o.limit_price * o.shares;
+    }
+  }
+  if (!hasSufficientCash(cost, committed, broker.account.cash)) {
+    log(`skipping buy: would need $${cost.toFixed(2)} ($${committed.toFixed(2)} already reserved), have $${broker.account.cash.toFixed(2)}`);
+    return false;
+  }
+
+  if (standingBuy) {
+    const drift = Math.abs(cap - standingBuy.limit_price) / standingBuy.limit_price;
+    if (drift < 0.02) return false;
+    broker.cancel(standingBuy.id);
+  }
+
+  try {
+    broker.submitLimit(symbol, "BUY", shares, cap, "autobot (lowball)", nowTs);
+    state.lastTradeTs = nowTs;
+    log(`BUY ${shares} ${symbol} limit @ $${cap.toFixed(2)} -- lowball (5min avg $${swingAvg.toFixed(2)}, sentiment ${sentiment >= 0 ? "+" : ""}${sentiment})`);
+    return true;
+  } catch (e) {
+    log(`BUY failed ${symbol}: ${(e as Error).message}`);
+    return false;
+  }
+}

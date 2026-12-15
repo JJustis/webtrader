@@ -260,6 +260,19 @@ export class Scheduler {
       ?.worker.postMessage({ type: "submitOrder", symbol, side, shares, limitPrice } satisfies WorkerInboundMessage);
   }
 
+  // The panic button: cancel every order, sell every position at
+  // market, and turn the account's automatic trading off.
+  panicClose(accountId: string): void {
+    this.workers.get(accountId)?.worker.postMessage({ type: "panicClose" } satisfies WorkerInboundMessage);
+  }
+
+  // Adds new cash to a running account (a funding transfer in a real
+  // run). Raises the P&L baseline by the same amount so a deposit is
+  // never counted as profit.
+  deposit(accountId: string, amount: number): void {
+    this.workers.get(accountId)?.worker.postMessage({ type: "deposit", amount } satisfies WorkerInboundMessage);
+  }
+
   resetTuner(accountId: string): void {
     this.workers.get(accountId)?.worker.postMessage({ type: "resetTuner" } satisfies WorkerInboundMessage);
   }

@@ -32,6 +32,9 @@ export interface SymbolView {
   sentiment: { score: number; headline: string };
   weeklyTrend: "" | "up" | "down" | "flat";
   priceHistory: Array<[number, number]>;
+  // Today's session range from the quote's meta block (0 = unknown).
+  dayLow: number;
+  dayHigh: number;
   holding: { shares: number; avgPrice: number; openTradeTs: number | null; peak: number };
   lastTradeTs: number;
   cooldownSec: number;

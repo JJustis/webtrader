@@ -139,6 +139,11 @@ export interface Quote {
   bid_ask_estimated: boolean;
   volume: number;
   previous_close: number;
+  // Today's session range, from the provider's meta block (0 = not
+  // known). Display-only for the Day Low / Day High columns, and the
+  // diversifier's grading input -- never a trade decision.
+  day_high: number;
+  day_low: number;
   market_timestamp: number; // unix seconds, provider's regularMarketTime
   fetched_at: number; // unix seconds, when we received this
   source: DataSource;
@@ -161,6 +166,8 @@ export function newQuote(symbol: string): Quote {
     bid_ask_estimated: false,
     volume: 0,
     previous_close: 0,
+    day_high: 0,
+    day_low: 0,
     market_timestamp: 0,
     fetched_at: 0,
     source: "live",

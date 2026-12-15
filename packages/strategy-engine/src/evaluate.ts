@@ -1,4 +1,4 @@
-import { Quote, StrategySettings } from "@cpptrader/shared";
+import { Quote, StrategySettings, effectiveMaxPositions } from "@cpptrader/shared";
 import { SymbolState } from "./engineState.js";
 import { LocalBroker } from "./localBroker.js";
 import { AccountRiskManager } from "./accountRiskManager.js";
@@ -156,7 +156,7 @@ export function evaluate(deps: EvaluateDeps): boolean {
   if (
     !dataStale &&
     state.sentiment.score >= minSentiment &&
-    hasPositionCapacity(deps.openPositionCount, settings.max_positions) &&
+    hasPositionCapacity(deps.openPositionCount, effectiveMaxPositions(settings)) &&
     haveAvg &&
     momentumOk &&
     weeklyOk
@@ -167,7 +167,7 @@ export function evaluate(deps: EvaluateDeps): boolean {
   const reasons: string[] = [];
   if (dataStale) reasons.push("data stale, no new entries");
   if (state.sentiment.score < minSentiment) reasons.push(`sentiment ${state.sentiment.score}`);
-  if (!hasPositionCapacity(deps.openPositionCount, settings.max_positions)) reasons.push("max positions reached");
+  if (!hasPositionCapacity(deps.openPositionCount, effectiveMaxPositions(settings))) reasons.push("max positions reached");
   if (!haveAvg) reasons.push("not enough swing history");
   if (!momentumOk) reasons.push(`already climbing (${momentum >= 0 ? "+" : ""}${momentum.toFixed(2)}% last 20s)`);
   if (!weeklyOk) reasons.push("20-week trend is down");

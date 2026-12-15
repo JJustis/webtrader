@@ -14,6 +14,10 @@ export interface SymbolViewMessage {
   sentiment: { score: number; headline: string };
   weeklyTrend: "" | "up" | "down" | "flat";
   priceHistory: Array<[number, number]>;
+  // Today's session range from the quote's meta block (0 = unknown).
+  // Display-only for the Day Low / Day High columns.
+  dayLow: number;
+  dayHigh: number;
   holding: { shares: number; avgPrice: number; openTradeTs: number | null; peak: number };
   lastTradeTs: number;
   // Effective cooldown (genome * aggressiveness) and the settings the
@@ -99,6 +103,15 @@ export interface SubmitOrderMessage {
   limitPrice: number;
 }
 
+export interface PanicCloseMessage {
+  type: "panicClose";
+}
+
+export interface DepositMessage {
+  type: "deposit";
+  amount: number;
+}
+
 export interface ResetTunerMessage {
   type: "resetTuner";
 }
@@ -124,6 +137,8 @@ export type WorkerInboundMessage =
   | SellNowMessage
   | UpdateSettingsMessage
   | SubmitOrderMessage
+  | PanicCloseMessage
+  | DepositMessage
   | ResetTunerMessage
   | MarketDetailMessage
   | ShutdownMessage;

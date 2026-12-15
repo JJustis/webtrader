@@ -28,6 +28,11 @@ export function AccountControls({
   const [settings, setSettings] = useState<Settings | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [symbol, setSymbol] = useState("");
+  // Feed-aggressiveness slider: held locally while dragging (the input
+  // stays responsive), committed to the server on release.
+  const [boostDraft, setBoostDraft] = useState<number | null>(null);
+  // Diversifier slider, same drag-then-commit pattern.
+  const [diversifierDraft, setDiversifierDraft] = useState<number | null>(null);
 
   const run = useCallback(
     async (action: () => Promise<void>) => {
@@ -51,6 +56,8 @@ export function AccountControls({
     run(async () => {
       setSettings(await authedFetch(`/api/accounts/${accountId}/settings`, { method: "PUT", body: JSON.stringify(patch) }));
       setDraft({});
+      setBoostDraft(null);
+      setDiversifierDraft(null);
     });
 
   const symbolAction = (action: "open-symbol" | "close-symbol" | "sell", value: string) =>
@@ -66,10 +73,34 @@ export function AccountControls({
     </label>
   );
 
+  const panicClose = () =>
+    run(async () => {
+      const ok = window.confirm(
+        "PANIC CLOSE\n\n" +
+          "- Cancel ALL orders\n" +
+          "- Sell ALL positions at market\n" +
+          "- Clear your buy/sell prices\n" +
+          "- Turn automatic trading OFF\n\n" +
+          "Continue?"
+      );
+      if (!ok) return;
+      await authedFetch(`/api/accounts/${accountId}/panic-close`, { method: "POST" });
+      setSettings(await authedFetch(`/api/accounts/${accountId}/settings`)); // trading now shows OFF
+    });
+
   return (
     <>
       {snapshot?.killSwitch && <div className="notice">Daily loss limit reached: no new buys until tomorrow.</div>}
       {snapshot?.mirrorWarning && <div className="notice bad">{snapshot.mirrorWarning}</div>}
+
+      <div className="panic-bar">
+        <button className="btn panic" disabled={!snapshot} onClick={panicClose}>
+          ⚠ PANIC — Close All
+        </button>
+        <span className="hint">
+          Cancels every order, sells every position at market, and turns automatic trading off for this account.
+        </span>
+      </div>
 
       <section className="card">
         <div className="card-head">
@@ -82,6 +113,51 @@ export function AccountControls({
         {!settings.enabled && (
           <p className="hint">Automatic trading is off: the bot places no orders and does not sell shares you already hold.</p>
         )}
+        <div className="slider-row">
+          <label htmlFor="discovery-boost">
+            Feed aggressiveness: <b>{boostDraft ?? Number(settings.discovery_boost ?? 1)}×</b>
+          </label>
+          <input
+            id="discovery-boost"
+            type="range"
+            min={1}
+            max={5}
+            step={0.5}
+            value={boostDraft ?? Number(settings.discovery_boost ?? 1)}
+            onChange={(e) => setBoostDraft(Number(e.target.value))}
+            onPointerUp={() => boostDraft !== null && save({ discovery_boost: boostDraft })}
+            onKeyUp={() => boostDraft !== null && save({ discovery_boost: boostDraft })}
+            onTouchEnd={() => boostDraft !== null && save({ discovery_boost: boostDraft })}
+          />
+          <span className="hint">
+            How aggressively the feed reader adds new tickers. 1× = normal, 5× = five times the trending
+            candidates, scans, and position slots the algorithm can bid on, with discovery cycles ~5× as
+            frequent. Applies while automatic trading and Find stocks are on.
+          </span>
+        </div>
+        <div className="slider-row">
+          <label htmlFor="diversifier-boost">
+            Stock diversifier: <b>{(diversifierDraft ?? Number(settings.diversifier_boost ?? 1)) <= 1 ? "OFF" : `${diversifierDraft ?? Number(settings.diversifier_boost ?? 1)}×`}</b>
+          </label>
+          <input
+            id="diversifier-boost"
+            type="range"
+            min={1}
+            max={5}
+            step={0.5}
+            value={diversifierDraft ?? Number(settings.diversifier_boost ?? 1)}
+            onChange={(e) => setDiversifierDraft(Number(e.target.value))}
+            onPointerUp={() => diversifierDraft !== null && save({ diversifier_boost: diversifierDraft })}
+            onKeyUp={() => diversifierDraft !== null && save({ diversifier_boost: diversifierDraft })}
+            onTouchEnd={() => diversifierDraft !== null && save({ diversifier_boost: diversifierDraft })}
+          />
+          <span className="hint">
+            Aggressive diversification: grades every remaining trending stock by its day range (low to high
+            over the day, plus the 5-minute span) and opens the widest-ranging ones -- stocks the normal
+            sentiment gate would have skipped. They then trade under the exact same strategy rules as
+            everything else. 1× = off.
+          </span>
+        </div>
         <div className="settings-grid">
           {NUMBER_SETTINGS.map(([key, label]) => (
             <label key={key} className="field">
@@ -128,6 +204,8 @@ export function AccountControls({
                 <div className="stock-row head">
                   <span>Stock</span>
                   <span>Price</span>
+                  <span>Day Low</span>
+                  <span>Day High</span>
                   <span>Shares</span>
                   <span>Buy at ($)</span>
                   <span>Sell at ($)</span>
@@ -139,6 +217,8 @@ export function AccountControls({
                     key={s}
                     symbol={s}
                     price={snapshot.lastPrices[s]}
+                    dayLow={snapshot.symbols?.[s]?.dayLow}
+                    dayHigh={snapshot.symbols?.[s]?.dayHigh}
                     shares={snapshot.positions[s]?.shares ?? 0}
                     closed={snapshot.closedMarkets.includes(s)}
                     override={snapshot.overrides[s]}
@@ -170,6 +250,8 @@ type Prices = { buyPrice: number | null; sellPrice: number | null; dollars: numb
 function SymbolRow({
   symbol,
   price,
+  dayLow,
+  dayHigh,
   shares,
   closed,
   override,
@@ -179,6 +261,8 @@ function SymbolRow({
 }: {
   symbol: string;
   price: number | undefined;
+  dayLow?: number;
+  dayHigh?: number;
   shares: number;
   closed: boolean;
   override: AccountSnapshot["overrides"][string] | undefined;
@@ -208,6 +292,8 @@ function SymbolRow({
         {closed && <small style={{ color: "var(--warn)" }}>market closed</small>}
       </strong>
       <span>{price === undefined ? "-" : `$${price.toFixed(2)}`}</span>
+      <span>{!dayLow ? "-" : `$${dayLow.toFixed(2)}`}</span>
+      <span>{!dayHigh ? "-" : `$${dayHigh.toFixed(2)}`}</span>
       <span>{shares}</span>
       {field("buy at", buy, setBuy)}
       {field("sell at", sell, setSell)}

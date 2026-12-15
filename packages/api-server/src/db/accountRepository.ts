@@ -58,10 +58,10 @@ export class AccountRepository {
     await this.pool.query(
       `INSERT INTO strategy_settings (account_id, enabled, trade_dollars, take_profit_pct, max_positions,
         cooldown_sec, research_sec, auto_discover, discover_sec, discover_min_sentiment, discover_volatile_sec,
-        discover_min_volatility_pct, discover_min_rise_pct, swing_window_sec, aggressiveness, profit_lock_dollars,
+        discover_min_volatility_pct, discover_min_rise_pct, discovery_boost, diversifier_boost, swing_window_sec, aggressiveness, profit_lock_dollars,
         aged_profit_take_dollars, downtrend_sell_rise_pct, min_loss_exit_age_sec, panic_loss_pct, panic_loss_dollars,
         fast_drop_dollars, fast_drop_window_sec, trend_reversal_dollars, trend_reversal_pct, trend_reversal_arm_dollars)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)`,
       [account.id, ...Object.values(defaultStrategySettings())]
     );
     return account;
@@ -143,6 +143,23 @@ export class AccountRepository {
     );
   }
 
+  // DEPOSIT for a stopped account: adds cash and raises the P&L
+  // baseline by the same amount (a deposit is not profit). The running
+  // path goes through the worker instead (Scheduler.deposit).
+  async deposit(accountId: string, amount: number): Promise<void> {
+    await this.pool.query(
+      "UPDATE accounts SET cash = cash + $2, starting_cash = starting_cash + $2 WHERE id = $1",
+      [accountId, amount]
+    );
+  }
+
+  // Removes the account and everything belonging to it (positions,
+  // orders, equity history, settings, GA/risk state, saved state --
+  // all FK ON DELETE CASCADE off accounts).
+  async deleteAccount(accountId: string): Promise<void> {
+    await this.pool.query("DELETE FROM accounts WHERE id = $1", [accountId]);
+  }
+
   async updateSettings(accountId: string, patch: Partial<StrategySettings>): Promise<void> {
     // Column names come from the known settings only, never from the request.
     const columns = Object.keys(defaultStrategySettings()).filter((k) => k in patch) as Array<keyof StrategySettings>;
@@ -157,7 +174,7 @@ export class AccountRepository {
     const result = await this.pool.query(
       `SELECT enabled, trade_dollars, take_profit_pct, max_positions, cooldown_sec, research_sec, auto_discover,
         discover_sec, discover_min_sentiment, discover_volatile_sec, discover_min_volatility_pct,
-        discover_min_rise_pct, swing_window_sec, aggressiveness, profit_lock_dollars, aged_profit_take_dollars,
+        discover_min_rise_pct, discovery_boost, diversifier_boost, swing_window_sec, aggressiveness, profit_lock_dollars, aged_profit_take_dollars,
         downtrend_sell_rise_pct, min_loss_exit_age_sec, panic_loss_pct, panic_loss_dollars, fast_drop_dollars,
         fast_drop_window_sec, trend_reversal_dollars, trend_reversal_pct, trend_reversal_arm_dollars
        FROM strategy_settings WHERE account_id = $1`,

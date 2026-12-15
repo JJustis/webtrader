@@ -23,16 +23,31 @@ describe("sentiment", () => {
     expect(scoreTitle("nothing special happened today")).toBe(0);
   });
 
+  it("recognizes the expanded web-port vocabulary", () => {
+    // Positive forms the original C++ list missed (substring check:
+    // "rallies" does not contain "rally").
+    expect(scoreTitle("chipmaker rallies on data center expansion")).toBeGreaterThan(0);
+    expect(scoreTitle("shares jump after optimistic outlook, buyback announced")).toBeGreaterThan(0);
+    expect(scoreTitle("stock surging toward all-time high after approval")).toBeGreaterThan(0);
+    expect(scoreTitle("retailer rebounds as quarterly results exceed estimates")).toBeGreaterThan(0);
+    // Negative forms the original missed.
+    expect(scoreTitle("shares tumble as trading halts amid subpoena")).toBeLessThan(0);
+    expect(scoreTitle("supplier bankruptcy sends customers reeling, warns ceo")).toBeLessThan(0);
+    expect(scoreTitle("regulators investigating company after selloff")).toBeLessThan(0);
+    // Neutral titles stay neutral.
+    expect(scoreTitle("company surprises nobody with a quiet quarter of headlines")).toBe(0);
+  });
+
   it("scoreHeadlines accumulates a running total and ignores already-seen titles", () => {
     const entry = newEntry();
     const r1 = scoreHeadlines(entry, [news("Company beats estimates"), news("Stock rallies hard")]);
     expect(r1.newCount).toBe(2);
-    expect(entry.score).toBe(2); // beats + rallies
+    expect(entry.score).toBe(3); // beats+beat (the documented substring quirk), plus "rallies" from the expanded list
 
     // same headlines again -> no new scoring
     const r2 = scoreHeadlines(entry, [news("Company beats estimates"), news("Stock rallies hard")]);
     expect(r2.newCount).toBe(0);
-    expect(entry.score).toBe(2);
+    expect(entry.score).toBe(3);
 
     // one new negative headline added ("probe" launched by regulators --
     // deliberately avoids "against" from the earlier lawsuit example,
@@ -40,7 +55,7 @@ describe("sentiment", () => {
     // +1 "gain" hit, a real property of substring-based scoring)
     const r3 = scoreHeadlines(entry, [news("Company beats estimates"), news("Regulators launch probe")]);
     expect(r3.newCount).toBe(1);
-    expect(entry.score).toBe(1); // 2 - 1 (probe)
+    expect(entry.score).toBe(2); // 3 - 1 (probe)
   });
 
   it("records the first headline that produced a non-zero score as the cached headline", () => {

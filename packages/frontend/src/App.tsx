@@ -151,6 +151,44 @@ export function App() {
     }
   }
 
+  async function deposit(account: AccountSummary) {
+    const input = window.prompt(
+      `Deposit cash into "${account.name}"\n\nAmount to add (this raises the P&L baseline by the same amount, so a deposit is never counted as profit):`,
+      "1000"
+    );
+    if (input === null) return;
+    const amount = Number(input);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setError("Deposit must be a positive number.");
+      return;
+    }
+    try {
+      await authedFetch(`/api/accounts/${account.id}/deposit`, { method: "POST", body: JSON.stringify({ amount }) });
+      setNotice(`Deposited $${amount.toLocaleString("en-US")} into "${account.name}".`);
+      await refreshAccounts();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
+  async function deleteAccount(account: AccountSummary) {
+    const confirmed = window.confirm(
+      `Delete account "${account.name}"?\n\nThis permanently removes the account and its entire history (positions, orders, profit timeline, settings). This cannot be undone.`
+    );
+    if (!confirmed) return;
+    try {
+      await authedFetch(`/api/accounts/${account.id}`, { method: "DELETE" });
+      if (selectedId === account.id) {
+        setSelectedId(null);
+        setSnapshot(null);
+      }
+      await refreshAccounts();
+      setNotice(`Deleted account "${account.name}".`);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
   async function goLive(account: AccountSummary) {
     const confirmed = window.confirm(
       `Switch "${account.name}" from Alpaca paper to LIVE real-money trading?\n\n` +
@@ -239,6 +277,11 @@ export function App() {
                 </button>
               ))}
             {selected && selected.strategyVariant === "paper_mirror" && (
+              <button className="btn" onClick={() => deposit(selected)}>
+                Deposit
+              </button>
+            )}
+            {selected && selected.strategyVariant === "paper_mirror" && (
               <button
                 className="btn warn"
                 disabled={goingLive}
@@ -246,6 +289,15 @@ export function App() {
                 onClick={() => goLive(selected)}
               >
                 {goingLive ? "Going live..." : "Go live"}
+              </button>
+            )}
+            {selected && !selectedRunning && (
+              <button
+                className="btn danger"
+                title="Permanently delete this account and its history"
+                onClick={() => deleteAccount(selected)}
+              >
+                Delete
               </button>
             )}
           </>

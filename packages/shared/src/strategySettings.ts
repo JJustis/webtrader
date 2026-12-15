@@ -15,6 +15,19 @@ export interface StrategySettings {
   discover_volatile_sec: number;
   discover_min_volatility_pct: number;
   discover_min_rise_pct: number;
+  // Web-port addition: feed-reader aggressiveness multiplier. 1 = the
+  // C++ behavior untouched; up to 5 = roughly five times as many
+  // trending candidates pulled, scanned, checked against news, and
+  // allowed as concurrent positions for the algorithm to bid on (and
+  // discovery cycles run ~5x as often). See effectiveMaxPositions().
+  discovery_boost: number;
+  // Web-port addition: aggressive stock diversifier. 1 = off (only the
+  // sentiment/volatility gates decide what gets watched). Above 1, the
+  // feed's remaining candidates are graded by their day range
+  // (high-low span) and the widest-ranging ones are opened to be
+  // traded by the SAME strategy rules -- no sentiment gate, everything
+  // else identical. See maybeDiversify().
+  diversifier_boost: number;
   swing_window_sec: number;
   aggressiveness: number;
   profit_lock_dollars: number;
@@ -44,6 +57,8 @@ export function defaultStrategySettings(): StrategySettings {
     discover_volatile_sec: 360.0,
     discover_min_volatility_pct: 3.0,
     discover_min_rise_pct: 2.0,
+    discovery_boost: 1.0,
+    diversifier_boost: 1.0,
     swing_window_sec: 300.0,
     aggressiveness: 0.3,
     profit_lock_dollars: 0.5, // sell a position once its profit reaches this
@@ -104,6 +119,8 @@ const SETTINGS_RANGES: Record<string, [number, number]> = {
   discover_volatile_sec: [30, 86400],
   discover_min_volatility_pct: [0, 100],
   discover_min_rise_pct: [0, 100],
+  discovery_boost: [1, 5],
+  diversifier_boost: [1, 5],
   swing_window_sec: [60, 3600],
   aggressiveness: [0, 1],
   profit_lock_dollars: [0.01, 1_000_000],
@@ -119,6 +136,14 @@ const SETTINGS_RANGES: Record<string, [number, number]> = {
   trend_reversal_arm_dollars: [0, 1_000_000],
 };
 const INTEGER_SETTINGS = new Set(["max_positions", "discover_min_sentiment"]);
+
+// The feed-reader boost also widens the position cap, otherwise extra
+// discovered tickers would be watched but never bid on. Base setting
+// is the user's per-trade plan; the boost is how much more the whole
+// funnel is allowed to run.
+export function effectiveMaxPositions(settings: Pick<StrategySettings, "max_positions" | "discovery_boost">): number {
+  return Math.ceil(settings.max_positions * (settings.discovery_boost || 1));
+}
 
 // Returns an error message, or null if every key in `patch` is a known
 // setting with an acceptable value.

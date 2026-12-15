@@ -54,6 +54,23 @@ input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-v
 .btn.go { background: var(--up); border-color: var(--up); color: #06180f; font-weight: 600; }
 .btn.warn { background: transparent; border-color: var(--warn); color: var(--warn); font-weight: 600; }
 .btn.danger { background: transparent; border-color: var(--down); color: var(--down); }
+
+/* Feed-aggressiveness slider. */
+.slider-row { display: flex; flex-direction: column; gap: 4px; margin: 10px 0 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
+.slider-row label b { color: var(--accent); }
+.slider-row input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+/* The panic button: big, solid red, impossible to miss. */
+.panic-bar { display: flex; align-items: center; gap: 12px; margin: 10px 0 14px; }
+.btn.panic {
+  background: var(--down);
+  border-color: var(--down);
+  color: #fff;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  padding: 10px 20px;
+  font-size: 15px;
+}
 .btn.quiet { background: transparent; color: var(--dim); }
 
 .topbar {
@@ -187,10 +204,10 @@ input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-v
 
 .scroll { overflow-x: auto; }
 
-.stocks { min-width: 860px; }
+.stocks { min-width: 1200px; }
 .stock-row {
   display: grid;
-  grid-template-columns: 90px 90px 60px 1fr 1fr 1fr 310px;
+  grid-template-columns: 90px 90px 90px 90px 60px 1fr 1fr 1fr 310px;
   gap: 10px;
   align-items: center;
   padding: 8px 0;

@@ -66,6 +66,8 @@ export class YahooMarketData {
     }
     q.previous_close = previous;
     q.volume = meta.regularMarketVolume ?? 0;
+    q.day_high = meta.regularMarketDayHigh ?? 0;
+    q.day_low = meta.regularMarketDayLow ?? 0;
     q.market_timestamp = meta.regularMarketTime ?? 0;
     q.fetched_at = Date.now() / 1000;
     q.source = "live";
@@ -95,6 +97,14 @@ export class YahooMarketData {
       });
     }
     q.bars = bars.length > 500 ? bars.slice(bars.length - 500) : bars;
+    // Fall back to the bars' own extremes when the meta block lacks
+    // the session range.
+    if (q.day_high === 0 || q.day_low === 0) {
+      for (const b of bars) {
+        q.day_high = Math.max(q.day_high, b.h);
+        q.day_low = q.day_low === 0 ? b.l : Math.min(q.day_low, b.l);
+      }
+    }
 
     const histStart = closes.length > 120 ? closes.length - 120 : 0;
     q.history = closes.slice(histStart);
@@ -153,7 +163,8 @@ export class YahooMarketData {
   }
 
   async trending(maxSymbols = 20): Promise<string[]> {
-    const url = "https://query1.finance.yahoo.com/v1/finance/trending/US";
+    // count widens Yahoo's own response; bigger boosts need bigger lists.
+    const url = `https://query1.finance.yahoo.com/v1/finance/trending/US?count=${Math.max(20, maxSymbols)}`;
     const body = await httpGet(url);
     const payload = JSON.parse(body);
 

@@ -108,6 +108,8 @@ describe("maybeDiscoverVolatile", () => {
       previous_close: 0,
       market_timestamp: 0,
       fetched_at: 0,
+      day_high: 0,
+      day_low: 0,
       source: "live",
     };
   }

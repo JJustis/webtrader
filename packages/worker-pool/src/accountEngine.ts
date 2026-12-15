@@ -14,6 +14,7 @@ import {
   handleManualOverride,
   maybeDiscover,
   maybeDiscoverVolatile,
+  maybeDiversify,
   maybeRefreshWeeklyTrend,
   newSymbolState,
   scoreHeadlines,
@@ -87,7 +88,7 @@ export class AccountEngine {
   private processStartTs = Date.now() / 1000;
   private alpacaLiveQuotes = new Map<string, number>();
   private lastPrices = new Map<string, number>();
-  private lastQuotes = new Map<string, { price: number; change: number; pct: number; fetchedAt: number; marketTs: number }>();
+  private lastQuotes = new Map<string, { price: number; change: number; pct: number; dayLow: number; dayHigh: number; fetchedAt: number; marketTs: number }>();
   private closedMarkets = new Set<string>();
   private tradePnl = new Map<string, number>(); // realized P&L of the position currently open
   private pendingMirrors: PendingMirror[] = [];
@@ -366,6 +367,42 @@ export class AccountEngine {
     this.config.log(`${symbol}: selling ${shares} shares now`);
   }
 
+  // PANIC: the big red button. Cancels EVERY order, sells EVERY
+  // position at market, clears the user's per-symbol prices (they would
+  // otherwise buy straight back in), and turns automatic trading off
+  // so nothing re-enters. Turning trading back on is a deliberate
+  // manual step afterwards.
+  // DEPOSIT: adds new cash to the account (what a real run would get
+  // from a funding transfer). The baseline starting_cash moves up by
+  // the same amount, so profit percentages and the leaderboard (which
+  // compare against the baseline) are not skewed by funding -- a
+  // deposit is not profit. Total-bought/sold, realized P&L and all
+  // order history stay untouched.
+  deposit(amount: number): void {
+    if (!(amount > 0)) return;
+    this.broker.account.cash += amount;
+    this.broker.account.starting_cash += amount;
+    this.config.log(`DEPOSIT: $${amount.toFixed(2)} added -- cash $${this.broker.account.cash.toFixed(2)}, baseline raised to $${this.broker.account.starting_cash.toFixed(2)} (no P&L impact)`);
+  }
+
+  panicClose(nowTs: number): void {
+    // Order matters: disabling trading first cancels every resting
+    // order (including any the user's overrides would keep re-placing),
+    // so the panic market sells below cannot be swept up by a later
+    // cancelAll.
+    this.updateSettings({ ...this.config.settings, enabled: false });
+    const held = Object.entries(this.broker.account.positions)
+      .filter(([, p]) => p.shares > 0)
+      .map(([s]) => s);
+    for (const s of held) this.sellNow(s, nowTs); // also drops that symbol's user prices
+    for (const [s] of this.config.manualOverrides) {
+      this.config.manualOverrides.delete(s);
+      this.cancelOrders(s);
+      this.lastLogByKey.delete(s);
+    }
+    this.config.log(`PANIC: all orders cancelled, ${held.length} position(s) sold at market, auto-trading OFF`);
+  }
+
   private cancelOrders(symbol: string): void {
     for (const o of this.broker.account.orders) {
       if (o.symbol === symbol) this.broker.cancel(o.id);
@@ -427,6 +464,8 @@ export class AccountEngine {
         lastPrice: q?.price ?? this.lastPrices.get(symbol) ?? 0,
         change: q?.change ?? 0,
         pct: q?.pct ?? 0,
+        dayLow: q?.dayLow ?? 0,
+        dayHigh: q?.dayHigh ?? 0,
         dataStale: q ? nowTs - q.fetchedAt > 90.0 : true,
         closedMarket: this.closedMarkets.has(symbol),
         swing: {
@@ -529,6 +568,8 @@ export class AccountEngine {
       price: quote.price,
       change: quote.change,
       pct: quote.pct,
+      dayLow: quote.day_low,
+      dayHigh: quote.day_high,
       fetchedAt: quote.fetched_at,
       marketTs: quote.market_timestamp,
     });
@@ -627,14 +668,18 @@ export class AccountEngine {
   }
 
   async runDiscovery(nowTs: number): Promise<void> {
-    if (!this.config.settings.enabled || nowTs - this.lastDiscoverTs < this.config.settings.discover_sec) return;
+    if (!this.config.settings.enabled || nowTs - this.lastDiscoverTs < this.config.settings.discover_sec / Math.max(1, this.config.settings.discovery_boost || 1)) return;
     this.lastDiscoverTs = nowTs;
     await maybeDiscover(this.discoveryDeps(nowTs));
+    // The diversifier runs on the same cadence, fishing the widened
+    // trending pool for wide-day-range candidates the sentiment gate
+    // would have skipped.
+    await maybeDiversify(this.discoveryDeps(nowTs));
   }
 
   async runDiscoveryVolatile(nowTs: number): Promise<void> {
     const s = this.config.settings;
-    if (!s.enabled || nowTs - this.lastVolatileDiscoverTs < s.discover_volatile_sec) return;
+    if (!s.enabled || nowTs - this.lastVolatileDiscoverTs < s.discover_volatile_sec / Math.max(1, s.discovery_boost || 1)) return;
     this.lastVolatileDiscoverTs = nowTs;
     await maybeDiscoverVolatile(this.discoveryDeps(nowTs));
   }

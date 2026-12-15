@@ -9,5 +9,6 @@ export * from "./trends.js";
 export * from "./trendRefresh.js";
 export * from "./marketDataPort.js";
 export * from "./discovery.js";
+export * from "./diversify.js";
 export * from "./manualOverride.js";
 export * from "./evaluate.js";

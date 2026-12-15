@@ -63,6 +63,12 @@ async function handleMessage(msg: WorkerInboundMessage): Promise<void> {
     case "submitOrder":
       engine?.submitManualOrder(msg.symbol, msg.side, msg.shares, msg.limitPrice, Date.now() / 1000);
       break;
+    case "panicClose":
+      engine?.panicClose(Date.now() / 1000);
+      break;
+    case "deposit":
+      engine?.deposit(msg.amount);
+      break;
     case "resetTuner":
       engine?.resetTuner();
       break;

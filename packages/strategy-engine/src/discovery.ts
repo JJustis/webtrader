@@ -1,4 +1,4 @@
-import { StrategySettings } from "@cpptrader/shared";
+import { StrategySettings, effectiveMaxPositions } from "@cpptrader/shared";
 import { SymbolState, newSymbolState } from "./engineState.js";
 import { MarketDataPort } from "./marketDataPort.js";
 import { scoreTitle } from "./sentiment.js";
@@ -37,10 +37,13 @@ function getOrCreateState(deps: DiscoveryDeps, symbol: string): SymbolState {
 
 export async function maybeDiscover(deps: DiscoveryDeps): Promise<void> {
   if (!deps.settings.enabled || !deps.settings.auto_discover) return;
+  // discovery_boost > 1 pulls a wider trending list and scans more
+  // unseen candidates per cycle (see StrategySettings.discovery_boost).
+  const boost = deps.settings.discovery_boost || 1;
 
   let candidates: string[];
   try {
-    candidates = await deps.market.trending(20);
+    candidates = await deps.market.trending(Math.round(20 * boost));
   } catch (e) {
     deps.log(`DISCOVER: trending lookup failed (${(e as Error).message})`);
     return;
@@ -50,7 +53,7 @@ export async function maybeDiscover(deps: DiscoveryDeps): Promise<void> {
   const unseen: string[] = [];
   for (const s of candidates) {
     if (!already.has(s)) unseen.push(s);
-    if (unseen.length >= 8) break;
+    if (unseen.length >= Math.ceil(8 * boost)) break;
   }
   if (unseen.length === 0) {
     deps.log("DISCOVER: no new trending symbols.");
@@ -59,7 +62,7 @@ export async function maybeDiscover(deps: DiscoveryDeps): Promise<void> {
   deps.log(`DISCOVER: scanning ${unseen.length} trending symbols (${unseen.join(", ")})`);
 
   for (const symbol of unseen) {
-    if (!hasPositionCapacity(deps.openPositionCount(), deps.settings.max_positions)) break;
+    if (!hasPositionCapacity(deps.openPositionCount(), effectiveMaxPositions(deps.settings))) break;
 
     let items;
     try {
@@ -107,10 +110,11 @@ export async function maybeDiscover(deps: DiscoveryDeps): Promise<void> {
 // also clear the bar.
 export async function maybeDiscoverVolatile(deps: DiscoveryDeps): Promise<void> {
   if (!deps.settings.enabled || !deps.settings.auto_discover) return;
+  const boost = deps.settings.discovery_boost || 1;
 
   let candidates: string[];
   try {
-    candidates = await deps.market.trending(20);
+    candidates = await deps.market.trending(Math.round(20 * boost));
   } catch (e) {
     deps.log(`DISCOVER(volatile): trending lookup failed (${(e as Error).message})`);
     return;
@@ -120,7 +124,7 @@ export async function maybeDiscoverVolatile(deps: DiscoveryDeps): Promise<void> 
   const unseen: string[] = [];
   for (const s of candidates) {
     if (!already.has(s)) unseen.push(s);
-    if (unseen.length >= 8) break;
+    if (unseen.length >= Math.ceil(8 * boost)) break;
   }
   if (unseen.length === 0) {
     deps.log("DISCOVER(volatile): no new trending symbols.");
@@ -128,7 +132,7 @@ export async function maybeDiscoverVolatile(deps: DiscoveryDeps): Promise<void> 
   }
 
   for (const symbol of unseen) {
-    if (!hasPositionCapacity(deps.openPositionCount(), deps.settings.max_positions)) break;
+    if (!hasPositionCapacity(deps.openPositionCount(), effectiveMaxPositions(deps.settings))) break;
 
     let q;
     try {

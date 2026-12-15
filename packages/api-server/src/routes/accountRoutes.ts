@@ -88,6 +88,43 @@ export function createAccountRoutes(
     })
   );
 
+  // Deposit: add cash to a running account (simulating a real funding
+  // transfer). Works whether the account is running or stopped; when
+  // running, the worker applies it and the new cash appears on the
+  // next snapshot.
+  router.post(
+    "/:id/deposit",
+    owned(async (account, req, res) => {
+      const amount = req.body?.amount;
+      if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0 || amount > MAX_STARTING_CASH) {
+        return res.status(400).json({ error: `amount must be a number from 0.01 to ${MAX_STARTING_CASH}` });
+      }
+      if (scheduler.isRunning(account.id)) {
+        scheduler.deposit(account.id, amount);
+        await writes.get(account.id);
+        res.status(204).send();
+      } else {
+        await accounts.deposit(account.id, amount);
+        res.status(204).send();
+      }
+    })
+  );
+
+  // Delete the account (removes joshuapaper-style test accounts from
+  // the dropdown). Refuses while the account is running -- stop it
+  // first, so no worker can write a stale state back after deletion.
+  router.delete(
+    "/:id",
+    owned(async (account, _req, res) => {
+      if (scheduler.isRunning(account.id)) {
+        return res.status(409).json({ error: "stop the account before deleting it" });
+      }
+      await writes.get(account.id);
+      await accounts.deleteAccount(account.id);
+      res.status(204).send();
+    })
+  );
+
   router.post(
     "/:id/go-live",
     owned(async (account, req, res) => {
@@ -320,6 +357,18 @@ export function createAccountRoutes(
       }
       if (!scheduler.isRunning(account.id)) return res.status(409).json({ error: "start the account first" });
       scheduler.submitOrder(account.id, symbol, side, shares, limitPrice);
+      res.status(204).send();
+    })
+  );
+
+  // The panic button: cancel ALL orders, sell ALL positions at market,
+  // clear the user's prices, and turn automatic trading off for this
+  // account. The frontend asks for confirmation before calling this.
+  router.post(
+    "/:id/panic-close",
+    owned(async (account, _req, res) => {
+      if (!scheduler.isRunning(account.id)) return res.status(409).json({ error: "start the account first" });
+      scheduler.panicClose(account.id);
       res.status(204).send();
     })
   );

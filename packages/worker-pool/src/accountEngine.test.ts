@@ -117,6 +117,34 @@ describe("AccountEngine end to end", () => {
     expect(engine.account.orders.filter((o) => o.status === "OPEN" || o.status === "SUBMITTING")).toEqual([]);
   });
 
+  it("deposit adds cash and raises the P&L baseline (a deposit is not profit)", () => {
+    const { engine } = setup();
+    const before = { cash: engine.account.cash, baseline: engine.account.starting_cash, pnl: engine.account.realized_pnl };
+    engine.deposit(5000);
+    expect(engine.account.cash).toBeCloseTo(before.cash + 5000);
+    expect(engine.account.starting_cash).toBeCloseTo(before.baseline + 5000); // baseline moves too
+    expect(engine.account.realized_pnl).toBe(before.pnl); // P&L untouched
+  });
+
+  it("panic close: cancels all orders, sells everything, turns trading off", async () => {
+    const { engine, feed, tick } = setup();
+    engine.openSymbol("ABC");
+    await buyIn(tick); // holds ABC
+    engine.setOverride("ABC", { buy_price: 95, dollars: 2000 }); // user prices, no resting order at 101
+    engine.submitManualOrder("ABC", "BUY", 10, 95, feed.now); // a resting buy order
+    expect(engine.account.orders.filter((o) => o.status === "OPEN" || o.status === "SUBMITTING").length).toBeGreaterThan(0);
+
+    engine.panicClose(feed.now);
+    // User prices cleared, auto-trading off, panic market sell submitted.
+    expect(engine.listOverrides()).toEqual({});
+    expect(engine.symbolViews(feed.now).ABC.tradingEnabled).toBe(false);
+    expect(engine.account.orders.filter((o) => o.side === "BUY" && (o.status === "OPEN" || o.status === "SUBMITTING"))).toEqual([]);
+
+    await tick(101); // fills the panic market sell (fills work while trading is off)
+    expect(engine.account.positions.ABC?.shares ?? 0).toBe(0);
+    expect(engine.account.orders.filter((o) => o.status === "OPEN" || o.status === "SUBMITTING")).toEqual([]);
+  });
+
   it("retries a sell mirror Alpaca could not see yet instead of pausing trading", async () => {
     // A SELL whose mirrored BUY is still filling on Alpaca: the first two
     // mirror submissions see no shares, the third goes through.

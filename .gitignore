@@ -25,3 +25,4 @@ packages/packages/
 
 # AI agent tooling kit (not part of the app)
 .agent/
+webtrader.zip

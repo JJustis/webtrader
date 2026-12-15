@@ -32,7 +32,7 @@ git remote get-url origin >nul 2>&1
 if errorlevel 1 git remote add origin https://github.com/JJustis/webtrader.git
 
 echo.
-echo Paste your GitHub personal access token (ghp_...). It is used for
+echo Paste your GitHub personal access token. It is used for
 echo this push only and is NOT saved to disk or into the repo.
 set "TOKEN="
 set /p TOKEN=Token: 

@@ -1,5 +1,3 @@
-import { effectiveMaxPositions } from "@cpptrader/shared";
-import { hasPositionCapacity } from "./riskManagerPure.js";
 import { DiscoveryDeps } from "./discovery.js";
 
 // The aggressive stock diversifier (web-port addition -- NOT a C++
@@ -76,7 +74,9 @@ export async function maybeDiversify(deps: DiscoveryDeps): Promise<void> {
   let opened = 0;
   for (const g of graded) {
     if (opened >= slots) break;
-    if (!hasPositionCapacity(deps.openPositionCount(), effectiveMaxPositions(deps.settings))) break;
+    // Watching is not bidding: the diversifier keeps the watchlist
+    // stocked even when position slots are full; evaluate()'s capacity
+    // gate decides whether an actual buy may fire.
     deps.log(
       `DIVERSIFY: ${g.symbol} graded in at ${g.grade.toFixed(1)}% day range ($${g.dayLow.toFixed(2)}-$${g.dayHigh.toFixed(
         2
@@ -85,5 +85,5 @@ export async function maybeDiversify(deps: DiscoveryDeps): Promise<void> {
     deps.openSymbolCb(g.symbol);
     opened++;
   }
-  if (opened === 0) deps.log(`DIVERSIFY: graded ${graded.length}, but no position capacity left.`);
+  if (opened === 0) deps.log(`DIVERSIFY: graded ${graded.length}, but none were opened (slots or data).`);
 }

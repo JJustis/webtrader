@@ -1,10 +1,9 @@
-import { StrategySettings, effectiveMaxPositions } from "@cpptrader/shared";
+import { StrategySettings } from "@cpptrader/shared";
 import { SymbolState, newSymbolState } from "./engineState.js";
 import { MarketDataPort } from "./marketDataPort.js";
 import { scoreTitle } from "./sentiment.js";
 import { confirmedUptrend } from "./trends.js";
 import { maybeRefreshWeeklyTrend, maybeRefreshYearlyTrend } from "./trendRefresh.js";
-import { hasPositionCapacity } from "./riskManagerPure.js";
 
 // Faithful port of autotrader_bot.cpp's maybeDiscover() --
 // sentiment-only discovery over Yahoo's trending-tickers list every
@@ -62,7 +61,10 @@ export async function maybeDiscover(deps: DiscoveryDeps): Promise<void> {
   deps.log(`DISCOVER: scanning ${unseen.length} trending symbols (${unseen.join(", ")})`);
 
   for (const symbol of unseen) {
-    if (!hasPositionCapacity(deps.openPositionCount(), effectiveMaxPositions(deps.settings))) break;
+    // NOTE: no position-capacity gate here -- watching a symbol is not
+    // bidding on it. Discovery keeps the watchlist full even when all
+    // position slots are taken; evaluate()'s own capacity gate decides
+    // whether an actual buy may fire.
 
     let items;
     try {
@@ -132,7 +134,8 @@ export async function maybeDiscoverVolatile(deps: DiscoveryDeps): Promise<void> 
   }
 
   for (const symbol of unseen) {
-    if (!hasPositionCapacity(deps.openPositionCount(), effectiveMaxPositions(deps.settings))) break;
+    // Same as maybeDiscover: watching is not bidding. No capacity gate
+    // here -- evaluate() gates the actual buys.
 
     let q;
     try {

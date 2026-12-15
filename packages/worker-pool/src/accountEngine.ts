@@ -27,7 +27,11 @@ export type StrategyVariant = "paper_mirror" | "live_mirror" | "yahoo_only";
 // A quote whose last real trade is older than this means the market is
 // closed (or the symbol is not trading): no orders are placed or filled.
 export const MARKET_CLOSED_AFTER_SEC = 180;
-const MAX_WATCHED_SYMBOLS = 30;
+// Watchlist cap. Hundreds are supportible because the worker ticks
+// money-on-the-line symbols every cycle and rotates the rest (see
+// accountWorker's tick case) -- watching a symbol costs almost nothing
+// between its rotated refreshes.
+export const MAX_WATCHED_SYMBOLS = 300;
 
 interface PendingMirror {
   id: string;
@@ -60,6 +64,9 @@ export interface EngineState {
   pendingMirrors: PendingMirror[];
   mirrorWarning: string | null;
   mirrorRetries?: MirrorRetry[]; // optional so older saved states load as-is
+  // Symbols the user added by hand ("Add stock") -- they outrank
+  // discovery picks when the watchlist is full.
+  userSymbols?: string[];
   overrides?: Record<string, ManualOverrideEntry>; // the user's own prices per symbol
 }
 
@@ -87,6 +94,7 @@ export class AccountEngine {
   private openSymbols = new Set<string>();
   private processStartTs = Date.now() / 1000;
   private alpacaLiveQuotes = new Map<string, number>();
+  private alpacaQuoteRefreshTs = new Map<string, number>(); // per-symbol throttle for the display-only Alpaca quote
   private lastPrices = new Map<string, number>();
   private lastQuotes = new Map<string, { price: number; change: number; pct: number; dayLow: number; dayHigh: number; fetchedAt: number; marketTs: number }>();
   private closedMarkets = new Set<string>();
@@ -99,8 +107,10 @@ export class AccountEngine {
   // mirror genuinely broken (which pauses buys until trading is
   // toggled off and on).
   private static readonly MIRROR_RETRY_GIVE_UP_MS = 10 * 60_000;
+  private lastMirrorReconcileTs = 0; // while paused, books are reconciled against Alpaca at most once a minute
   private lastDiscoverTs = 0;
   private lastVolatileDiscoverTs = 0;
+  private userSymbols = new Set<string>();
   private lastLogByKey = new Map<string, string>();
   private lastEquitySampleTs = 0;
   private flatTrendBarsCache = new Map<string, { bars: Bar[]; fetchedTs: number }>();
@@ -149,6 +159,7 @@ export class AccountEngine {
     this.mirrorRetries = state.mirrorRetries ?? [];
     this.mirrorWarningText = state.mirrorWarning;
     for (const [symbol, o] of Object.entries(state.overrides ?? {})) this.config.manualOverrides.set(symbol, o);
+    for (const s of state.userSymbols ?? []) this.userSymbols.add(s);
   }
 
   exportState(): EngineState {
@@ -173,6 +184,7 @@ export class AccountEngine {
       pendingMirrors: this.pendingMirrors,
       mirrorRetries: this.mirrorRetries,
       mirrorWarning: this.mirrorWarningText,
+      userSymbols: Array.from(this.userSymbols),
       overrides: this.listOverrides(),
     };
   }
@@ -183,9 +195,52 @@ export class AccountEngine {
   }
 
   private flagMirror(message: string): void {
-    this.mirrorWarningText = `${message}. New buys are paused; check Alpaca, then turn trading off and on.`;
+    this.mirrorWarningText = `${message}. New buys are paused; trading resumes automatically once the local books match Alpaca.`;
     this.broker.cancelBuys();
     this.config.log(`MIRROR PROBLEM: ${message}`);
+    this.lastMirrorReconcileTs = 0; // reconcile on the very next checkMirrors
+  }
+
+  private clearMirrorWarning(reason: string): void {
+    if (!this.mirrorWarningText) return;
+    this.mirrorWarningText = null;
+    this.config.log(`MIRROR RECONCILED: ${reason} -- auto-resuming buys (no manual toggle needed)`);
+  }
+
+  // While the mirror warning is active, reconcile the local books
+  // against Alpaca's ground truth every ~60s. Alpaca is the real
+  // account: a local position claiming shares Alpaca does not hold is
+  // a bookkeeping error (the mirrored order was rejected after the
+  // local fill) and is corrected here -- position trimmed to what
+  // Alpaca actually holds, cash refunded at the position's average
+  // price. Once every local position is covered by real Alpaca
+  // shares, the pause lifts by itself.
+  private async reconcileMirror(): Promise<void> {
+    const adapter = this.config.mirrorAdapter;
+    if (!adapter) return;
+    const now = Date.now();
+    if (now - this.lastMirrorReconcileTs < 60_000) return;
+    this.lastMirrorReconcileTs = now;
+    const heldLocally = Object.entries(this.broker.account.positions).filter(([, p]) => p.shares > 0);
+    for (const [symbol, pos] of heldLocally) {
+      let held: number;
+      try {
+        held = await adapter.fetchRealHeldShares(symbol);
+      } catch {
+        return; // Alpaca unreachable -- stay paused, try again next cycle
+      }
+      if (held >= pos.shares) continue;
+      // Local claims shares Alpaca never held: fix the books.
+      const removed = pos.shares - held;
+      const refund = removed * pos.avg_price;
+      pos.shares = held;
+      if (pos.shares === 0) delete this.broker.account.positions[symbol];
+      this.broker.account.cash += refund;
+      this.config.log(
+        `BOOKS CORRECTED: local had ${removed} extra ${symbol} that Alpaca never held -- position trimmed to ${held}, $${refund.toFixed(2)} refunded to cash (the mirrored order was rejected)`
+      );
+    }
+    this.clearMirrorWarning("every local position is now covered by real Alpaca shares");
   }
 
   // Submits one mirrored fill. A SELL can race the mirrored BUY that funds
@@ -198,6 +253,11 @@ export class AccountEngine {
     try {
       const id = await mirror.submitMarket(symbol, side, shares);
       this.pendingMirrors.push({ id, symbol, side, shares });
+      // A SELL accepted by Alpaca proves the link is healthy again: it
+      // means Alpaca really held (and now released) those shares. Lift
+      // the pause immediately; a BUY acceptance alone does not prove
+      // the share counts agree, so that waits for reconcileMirror().
+      if (side === "SELL") this.clearMirrorWarning("a mirrored SELL was accepted by Alpaca");
     } catch (e) {
       if (e instanceof AlpacaNoSharesError) {
         this.queueMirrorRetry(symbol, side, shares);
@@ -244,6 +304,7 @@ export class AccountEngine {
         const id = await adapter.submitMarket(r.symbol, r.side, r.shares);
         this.pendingMirrors.push({ id, symbol: r.symbol, side: r.side, shares: r.shares });
         this.mirrorRetries = this.mirrorRetries.filter((x) => x !== r);
+        if (r.side === "SELL") this.clearMirrorWarning("a retried mirrored SELL was accepted by Alpaca");
         this.config.log(
           `RECOVERED: ${r.side} ${r.shares} ${r.symbol} reached Alpaca after ${r.attempts} automatic ${r.attempts === 1 ? "retry" : "retries"}`
         );
@@ -257,6 +318,7 @@ export class AccountEngine {
 
   async checkMirrors(): Promise<void> {
     await this.retryPendingMirrors();
+    if (this.mirrorWarningText) await this.reconcileMirror();
     const adapter = this.config.mirrorAdapter;
     if (!adapter) return;
     for (const m of [...this.pendingMirrors]) {
@@ -319,13 +381,36 @@ export class AccountEngine {
     return { ts: nowTs, equity: this.equity(), realizedPnl: this.broker.account.realized_pnl };
   }
 
-  openSymbol(symbol: string): void {
-    if (this.openSymbols.has(symbol)) return;
-    if (this.openSymbols.size >= MAX_WATCHED_SYMBOLS) {
-      this.config.log(`not watching ${symbol}: already watching ${MAX_WATCHED_SYMBOLS} symbols`);
+  openSymbol(symbol: string, byUser = false): void {
+    if (this.openSymbols.has(symbol)) {
+      if (byUser) this.userSymbols.add(symbol);
       return;
     }
+    if (this.openSymbols.size >= MAX_WATCHED_SYMBOLS) {
+      if (!byUser) {
+        this.config.log(`not watching ${symbol}: already watching ${MAX_WATCHED_SYMBOLS} symbols`);
+        return;
+      }
+      // The user's own pick always wins over a discovery pick: evict
+      // one watched symbol with no money or user intent behind it --
+      // no shares held, no open orders, no user prices, not one the
+      // user added themselves.
+      const evict = [...this.openSymbols].find(
+        (s) =>
+          !this.userSymbols.has(s) &&
+          !(this.broker.account.positions[s]?.shares > 0) &&
+          !this.config.manualOverrides.has(s) &&
+          !this.broker.account.orders.some((o) => o.symbol === s && (o.status === "OPEN" || o.status === "SUBMITTING"))
+      );
+      if (!evict) {
+        this.config.log(`not watching ${symbol}: the watchlist is full of your own picks or active trades`);
+        return;
+      }
+      this.config.log(`watchlist full -- making room for ${symbol}: dropped ${evict} (discovery pick, nothing held)`);
+      this.closeSymbol(evict);
+    }
     this.openSymbols.add(symbol);
+    if (byUser) this.userSymbols.add(symbol);
     // Discovery may already have scored this symbol; keep that.
     if (!this.symbolStates.has(symbol)) this.symbolStates.set(symbol, newSymbolState());
   }
@@ -417,6 +502,7 @@ export class AccountEngine {
     this.cancelOrders(symbol);
     this.config.manualOverrides.delete(symbol);
     this.openSymbols.delete(symbol);
+    this.userSymbols.delete(symbol);
     this.symbolStates.delete(symbol);
     this.closedMarkets.delete(symbol);
     this.lastPrices.delete(symbol);
@@ -433,6 +519,22 @@ export class AccountEngine {
 
   listOpenSymbols(): string[] {
     return Array.from(this.openSymbols);
+  }
+
+  // True when this symbol needs a fresh quote EVERY tick cycle: money
+  // or user intent is on the line (a held position, resting orders, or
+  // the user's own buy/sell prices). Everything else in a large
+  // watchlist rotates -- it only needs a refreshed quote every ~60s.
+  isPrioritySymbol(symbol: string): boolean {
+    if ((this.broker.account.positions[symbol]?.shares ?? 0) > 0) return true;
+    if (
+      this.broker.account.orders.some(
+        (o) => o.symbol === symbol && (o.status === "OPEN" || o.status === "SUBMITTING" || o.status === "PENDING_PARENT")
+      )
+    )
+      return true;
+    if (this.config.manualOverrides.has(symbol)) return true;
+    return false;
   }
 
   listClosedMarkets(): string[] {
@@ -476,7 +578,11 @@ export class AccountEngine {
         },
         sentiment: { score: state.sentiment.score, headline: state.sentiment.headline },
         weeklyTrend: state.weeklyTrend,
-        priceHistory: state.priceHistory.map(([ts, price]) => [ts, price]),
+        // Trimmed for the snapshot only: the live chart needs the last
+        // ~5 minutes; with hundreds of watched symbols an untrimmed
+        // history would bloat every 3s snapshot to multiple MB. The
+        // engine state keeps its full history for the strategy.
+        priceHistory: state.priceHistory.slice(-120).map(([ts, price]) => [ts, price]),
         holding: {
           shares: pos.shares,
           avgPrice: pos.avg_price,
@@ -531,8 +637,14 @@ export class AccountEngine {
     return { bars: await market.historyBars(symbol, "max", "1wk") };
   }
 
+  // Throttled display-quote refresh: with hundreds of watched symbols
+  // this runs constantly, and Alpaca's data API rate-limits hard. One
+  // refresh per symbol per ~30s is plenty for a display-only quote.
   async refreshAlpacaLiveQuote(symbol: string): Promise<void> {
     if (!this.config.displayQuoteAdapter) return;
+    const last = this.alpacaQuoteRefreshTs.get(symbol) ?? 0;
+    if (this.lastPrices.has(symbol) && Date.now() / 1000 - last < 30) return;
+    this.alpacaQuoteRefreshTs.set(symbol, Date.now() / 1000);
     try {
       const price = await this.config.displayQuoteAdapter.fetchQuote(symbol);
       if (price > 0) this.alpacaLiveQuotes.set(symbol, price);

@@ -96,6 +96,28 @@ describe("Scheduler + AccountWorker integration", () => {
     expect(snapB!.cash).toBe(2000);
   }, 15000);
 
+  it("openSymbol (the Add-stock path) shows the symbol on the next snapshot", async () => {
+    scheduler = new Scheduler(WORKER_PATH);
+    await scheduler.startAccount({
+      accountId: "acct-add",
+      variant: "yahoo_only",
+      startingCash: 10000,
+      settings: { ...defaultStrategySettings(), enabled: false },
+      mirrorCredentials: null,
+      displayCredentials: null,
+      manualOverrides: new Map(),
+      openSymbols: [],
+    });
+
+    scheduler.openSymbol("acct-add", "AAPL"); // the exact call the /open-symbol route makes
+    // Wait for the worker to process it and emit a fresh snapshot.
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 200));
+      if (scheduler.getSnapshot("acct-add")?.openSymbols.includes("AAPL")) break;
+    }
+    expect(scheduler.getSnapshot("acct-add")?.openSymbols).toContain("AAPL");
+  }, 15000);
+
   it("stopAccount cleanly removes the account from the running set", async () => {
     scheduler = new Scheduler(WORKER_PATH);
     await scheduler.startAccount({

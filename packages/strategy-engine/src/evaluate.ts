@@ -497,16 +497,25 @@ function buyLow(
     }
   }
 
-  const shares = Math.floor(settings.trade_dollars / cap);
-  if (shares <= 0) return false;
-  const cost = shares * cap;
-
   let committed = 0;
   for (const o of broker.account.orders) {
     if ((o.status === "OPEN" || o.status === "SUBMITTING") && o.side === "BUY") {
       committed += o.limit_price * o.shares;
     }
   }
+  // Spend idle cash aggressively. A fixed trade_dollars parks the tail
+  // of the bankroll forever whenever max_positions * trade_dollars is
+  // less than cash -- the remainder never trades. Whatever is idle
+  // (cash minus open-buy reservations) is spread evenly across the
+  // position slots still open, on top of the user's trade_dollars
+  // floor. Still capped by the real cash check below, and the buy
+  // targets/cooldowns/gates are unchanged.
+  const slotsLeft = Math.max(1, effectiveMaxPositions(settings) - deps.openPositionCount);
+  const idle = broker.account.cash - committed;
+  const budget = Math.max(settings.trade_dollars, idle / slotsLeft);
+  const shares = Math.floor(budget / cap);
+  if (shares <= 0) return false;
+  const cost = shares * cap;
   if (!hasSufficientCash(cost, committed, broker.account.cash)) {
     log(`skipping buy: would need $${cost.toFixed(2)} ($${committed.toFixed(2)} already reserved), have $${broker.account.cash.toFixed(2)}`);
     return false;

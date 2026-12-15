@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { defaultStrategySettings, newQuote } from "@cpptrader/shared";
 import { MarketDataPort } from "@cpptrader/strategy-engine";
-import { AlpacaAdapter, AlpacaNoSharesError } from "@cpptrader/broker-adapter";
+import { AlpacaAdapter, AlpacaApiError, AlpacaNoSharesError } from "@cpptrader/broker-adapter";
 import { AccountEngine, EngineState } from "./accountEngine.js";
 
 // Drives the real engine (broker, strategy, risk) with a price feed the
@@ -117,6 +117,24 @@ describe("AccountEngine end to end", () => {
     expect(engine.account.orders.filter((o) => o.status === "OPEN" || o.status === "SUBMITTING")).toEqual([]);
   });
 
+  it("user-added symbols make room at the watchlist cap; discovery picks do not", () => {
+    const { engine } = setup();
+    for (let i = 0; i < 300; i++) engine.openSymbol(`S${i}`); // discovery-style adds fill the cap
+    engine.openSymbol("MINE"); // discovery-style add at cap -> refused
+    expect(engine.listOpenSymbols()).not.toContain("MINE");
+    engine.openSymbol("MINE", true); // user's own pick -> evicts a discovery pick
+    expect(engine.listOpenSymbols()).toContain("MINE");
+    expect(engine.listOpenSymbols().length).toBe(300);
+  });
+
+  it("priority symbols are exactly those with money or user intent on the line", () => {
+    const { engine } = setup();
+    engine.openSymbol("FLAT"); // just watched -- not priority
+    expect(engine.isPrioritySymbol("FLAT")).toBe(false);
+    engine.setOverride("FLAT", { buy_price: 95, dollars: 1000 }); // user prices -> priority
+    expect(engine.isPrioritySymbol("FLAT")).toBe(true);
+  });
+
   it("deposit adds cash and raises the P&L baseline (a deposit is not profit)", () => {
     const { engine } = setup();
     const before = { cash: engine.account.cash, baseline: engine.account.starting_cash, pnl: engine.account.realized_pnl };
@@ -143,6 +161,69 @@ describe("AccountEngine end to end", () => {
     await tick(101); // fills the panic market sell (fills work while trading is off)
     expect(engine.account.positions.ABC?.shares ?? 0).toBe(0);
     expect(engine.account.orders.filter((o) => o.status === "OPEN" || o.status === "SUBMITTING")).toEqual([]);
+  });
+
+  it("auto-resumes trading after a mirror rejection once books match Alpaca again", async () => {
+    let failNext = false;
+    let alpacaHeld = 0;
+    const mirror = {
+      submitMarket: async (symbol: string, side: "BUY" | "SELL", shares: number) => {
+        if (failNext) throw new AlpacaApiError("insufficient buying power");
+        return `mirror-${side}-${shares}`;
+      },
+      fetchOrderStatus: async () => "filled",
+      fetchQuote: async () => 100,
+      fetchRealHeldShares: async () => alpacaHeld,
+    } as unknown as AlpacaAdapter;
+    const { engine, feed, tick } = setup(undefined, new Map(), mirror);
+    engine.openSymbol("ABC");
+    await buyIn(tick); // holds ABC, mirrors fine
+    alpacaHeld = engine.account.positions.ABC.shares;
+    expect(engine.mirrorWarning).toBeNull();
+
+    failNext = true; // Alpaca rejects the next mirrored submission
+    engine.sellNow("ABC", feed.now);
+    await tick(101); // local fill; mirror rejected -> pause
+    await new Promise((r) => setTimeout(r, 10));
+    expect(engine.mirrorWarning).toContain("New buys are paused");
+
+    // While paused, a fresh position cannot open even via user prices:
+    engine.openSymbol("DEF");
+    engine.setOverride("DEF", { buy_price: 90, dollars: 500 });
+    for (const p of [100, 102, 99, 101, 100, 102, 101]) await tick(p, 12);
+    expect(engine.account.positions.DEF?.shares ?? 0).toBe(0);
+
+    // Recovery: the ABC sell actually went through on Alpaca (held drops
+    // to 0) and the books now agree -> reconciliation lifts the pause.
+    failNext = false;
+    alpacaHeld = 0;
+    await engine.checkMirrors();
+    expect(engine.mirrorWarning).toBeNull();
+  });
+
+  it("reconciles the books against Alpaca and auto-resumes after a rejected mirror", async () => {
+    const mirror = {
+      submitMarket: async () => {
+        throw new AlpacaApiError("would exceed buying power");
+      },
+      fetchOrderStatus: async () => "filled",
+      fetchQuote: async () => 100,
+      fetchRealHeldShares: async () => 0, // the mirrored BUY was rejected: Alpaca holds nothing
+    } as unknown as AlpacaAdapter;
+    const { engine, feed, tick } = setup(undefined, new Map(), mirror);
+    engine.openSymbol("ABC");
+    await buyIn(tick); // local buy fills; every mirror submission is rejected
+    await new Promise((r) => setTimeout(r, 10));
+    expect(engine.mirrorWarning).toContain("New buys are paused");
+    const shares = engine.account.positions.ABC.shares;
+    const avgPrice = engine.account.positions.ABC.avg_price;
+    const cashBefore = engine.account.cash;
+
+    await engine.checkMirrors(); // reconciliation runs on the next tick
+    // Books corrected: phantom position gone, cash refunded at avg price.
+    expect(engine.account.positions.ABC?.shares ?? 0).toBe(0);
+    expect(engine.account.cash).toBeCloseTo(cashBefore + shares * avgPrice);
+    expect(engine.mirrorWarning).toBeNull(); // trading auto-resumed
   });
 
   it("retries a sell mirror Alpaca could not see yet instead of pausing trading", async () => {
@@ -184,7 +265,7 @@ describe("AccountEngine end to end", () => {
     expect(logs.some((l) => l.startsWith("RECOVERED"))).toBe(true);
   });
 
-  it("flags the mirror only when a retried sell is really rejected by Alpaca", async () => {
+  it("a retried sell that never lands: flagged, then auto-resumed once books are flat", async () => {
     const mirror = {
       submitMarket: async () => {
         throw new AlpacaNoSharesError("no shares actually held on Alpaca yet");
@@ -192,7 +273,7 @@ describe("AccountEngine end to end", () => {
       fetchOrderStatus: async () => "filled",
       fetchQuote: async () => 100,
     } as unknown as AlpacaAdapter;
-    const { engine, feed, tick } = setup(undefined, new Map(), mirror);
+    const { engine, feed, tick, logs } = setup(undefined, new Map(), mirror);
     engine.openSymbol("ABC");
     await buyIn(tick);
     engine.sellNow("ABC", feed.now);
@@ -200,15 +281,17 @@ describe("AccountEngine end to end", () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(engine.mirrorWarning).toBeNull();
 
-    // Push the queue past its give-up window.
+    // Push the queue past its give-up window: the mirror is flagged...
     const queue = (
       engine as unknown as { mirrorRetries: { lastAttemptTs: number; firstAttemptTs: number }[] }
     ).mirrorRetries;
     queue[0].firstAttemptTs = Date.now() - 11 * 60_000;
     queue[0].lastAttemptTs = Date.now() - 60_000;
     await engine.checkMirrors();
-    expect(engine.mirrorWarning).toContain("New buys are paused");
-    expect(engine.account.orders.filter((o) => o.side === "BUY" && o.status === "OPEN")).toEqual([]);
+    expect(logs.some((l) => l.startsWith("MIRROR PROBLEM"))).toBe(true);
+    // ...but the account is flat and nothing is queued, so the books
+    // trivially agree and reconciliation auto-resumes trading.
+    expect(engine.mirrorWarning).toBeNull();
   });
 });
 

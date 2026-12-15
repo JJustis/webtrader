@@ -49,7 +49,7 @@ async function handleMessage(msg: WorkerInboundMessage): Promise<void> {
       return;
     }
     case "openSymbol":
-      engine?.openSymbol(msg.symbol);
+      engine?.openSymbol(msg.symbol, msg.byUser === true);
       break;
     case "closeSymbol":
       engine?.closeSymbol(msg.symbol);
@@ -109,7 +109,19 @@ async function handleMessage(msg: WorkerInboundMessage): Promise<void> {
     case "tick": {
       if (!engine) return;
       await engine.checkMirrors();
-      for (const symbol of engine.listOpenSymbols()) {
+      // Hundreds of watched symbols cannot all get a fresh quote every
+      // 3s: fetches run sequentially and Yahoo rate-limits. Symbols
+      // with money or user intent on the line (a position, resting
+      // orders, user prices) tick every cycle; the rest rotate so each
+      // is refreshed at least every ~60s (20 slices x 3s ticks).
+      const priority: string[] = [];
+      const rotating: string[] = [];
+      for (const s of engine.listOpenSymbols()) (engine.isPrioritySymbol(s) ? priority : rotating).push(s);
+      const sliceCount = Math.max(1, Math.ceil(rotating.length / 20));
+      const sliceSize = Math.ceil(rotating.length / sliceCount);
+      const sliceStart = (tickRotation++ % sliceCount) * sliceSize;
+      const slice = rotating.slice(sliceStart, sliceStart + sliceSize);
+      for (const symbol of [...priority, ...slice]) {
         try {
           await engine.tickSymbol(symbol, msg.nowTs);
           await engine.refreshAlpacaLiveQuote(symbol);
@@ -186,6 +198,7 @@ function sendSnapshot(): void {
 // still queued or running is dropped.
 let queue: Promise<void> = Promise.resolve();
 let tickQueued = false;
+let tickRotation = 0; // rotating slice of non-priority symbols per tick (see the tick case)
 
 port.on("message", (msg: WorkerInboundMessage) => {
   if (msg.type === "tick") {

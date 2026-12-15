@@ -93,7 +93,7 @@ describe("maybeDiversify", () => {
     expect(openSymbolCb.mock.calls.map((c) => c[0])).toEqual(["S6", "S5", "S4", "S3"]);
   });
 
-  it("respects the effective position capacity", async () => {
+  it("keeps the watchlist stocked even when position capacity is full (bids stay gated)", async () => {
     const openSymbolCb = vi.fn();
     const market = fakeMarket({
       trending: vi.fn(async () => ["WILD", "CALM"]),
@@ -107,7 +107,9 @@ describe("maybeDiversify", () => {
       openPositionCount: () => 5,
     });
     await maybeDiversify(deps);
-    expect(openSymbolCb).not.toHaveBeenCalled();
+    // Symbols are still opened to be watched; evaluate()'s capacity
+    // gate is what blocks an actual BUY while the slots are full.
+    expect(openSymbolCb.mock.calls.map((c) => c[0])).toEqual(["WILD", "CALM"]);
   });
 
   it("skips candidates with no gradable range", async () => {

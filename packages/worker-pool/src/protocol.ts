@@ -71,6 +71,7 @@ export interface TickMessage {
 export interface OpenSymbolMessage {
   type: "openSymbol";
   symbol: string;
+  byUser?: boolean; // "Add stock" picks outrank discovery picks at the watchlist cap
 }
 
 export interface CloseSymbolMessage {

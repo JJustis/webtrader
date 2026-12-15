@@ -235,7 +235,7 @@ export class Scheduler {
   }
 
   openSymbol(accountId: string, symbol: string): void {
-    this.workers.get(accountId)?.worker.postMessage({ type: "openSymbol", symbol } satisfies WorkerInboundMessage);
+    this.workers.get(accountId)?.worker.postMessage({ type: "openSymbol", symbol, byUser: true } satisfies WorkerInboundMessage);
   }
 
   closeSymbol(accountId: string, symbol: string): void {

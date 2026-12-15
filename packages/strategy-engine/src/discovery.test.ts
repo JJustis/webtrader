@@ -76,7 +76,7 @@ describe("maybeDiscover", () => {
     expect(market.news).toHaveBeenCalledWith("TSLA", 10);
   });
 
-  it("stops scanning once position capacity is reached", async () => {
+  it("keeps scanning even when position capacity is reached (watching is not bidding)", async () => {
     const market = fakeMarket({ trending: vi.fn(async () => ["AAPL", "TSLA"]) });
     const deps = makeDeps({
       market,
@@ -84,7 +84,7 @@ describe("maybeDiscover", () => {
       openPositionCount: () => 1,
     });
     await maybeDiscover(deps);
-    expect(market.news).not.toHaveBeenCalled();
+    expect(market.news).toHaveBeenCalled(); // watchlist stays stocked; buys are gated in evaluate()
   });
 });
 

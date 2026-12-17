@@ -409,7 +409,15 @@ export function App() {
             {selectedId && (
               <AccountControls key={selectedId} accountId={selectedId} snapshot={snapshot} authedFetch={authedFetch} onError={setError} />
             )}
-            {snapshot && <Dashboard snapshot={snapshot} onSelectSymbol={setActiveTab} />}
+            {snapshot && (
+              <Dashboard
+                snapshot={snapshot}
+                onSelectSymbol={setActiveTab}
+                authedFetch={authedFetch}
+                onError={setError}
+                accountId={selectedId!}
+              />
+            )}
           </>
         )}
       </main>

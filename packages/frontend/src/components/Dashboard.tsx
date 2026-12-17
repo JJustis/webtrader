@@ -1,9 +1,12 @@
+import { useState } from "react";
 import { StatsRow } from "./StatsRow";
 import { ProfitTimeline } from "./ProfitTimeline";
 import { AvgProfitRates } from "./AvgProfitRates";
 import { OpenOrdersTable } from "./OpenOrdersTable";
 import { PositionsTable } from "./PositionsTable";
 import { FilledOrdersTable } from "./FilledOrdersTable";
+import { SymbolDiagnostic } from "./SymbolDiagnostic";
+import { AuthedFetch } from "./AccountControls";
 import { AccountSnapshot } from "../types";
 
 // The headline numbers, shown above the controls.
@@ -33,19 +36,50 @@ export function Summary({ snapshot, startingCash }: { snapshot: AccountSnapshot;
 export function Dashboard({
   snapshot,
   onSelectSymbol,
+  authedFetch,
+  onError,
+  accountId,
 }: {
   snapshot: AccountSnapshot;
   onSelectSymbol?: (symbol: string) => void;
+  authedFetch: AuthedFetch;
+  onError: (message: string | null) => void;
+  accountId: string;
 }) {
+  // Clicking a stock in Positions or Open Orders opens the inline
+  // diagnostic preview (past week, day swing, sell-at box) instead of
+  // jumping straight to the full stock tab.
+  const [diagSymbol, setDiagSymbol] = useState<string | null>(null);
+
   return (
     <>
+      {diagSymbol && snapshot.openSymbols.includes(diagSymbol) && (
+        <SymbolDiagnostic
+          key={diagSymbol}
+          accountId={accountId}
+          symbol={diagSymbol}
+          snapshot={snapshot}
+          authedFetch={authedFetch}
+          onError={onError}
+          onOpenTab={(s) => {
+            setDiagSymbol(null);
+            onSelectSymbol?.(s);
+          }}
+          onClose={() => setDiagSymbol(null)}
+        />
+      )}
       <PositionsTable
         positions={snapshot.positions}
         lastPrices={snapshot.lastPrices}
         orders={snapshot.orders}
-        onSelectSymbol={onSelectSymbol}
+        onSelectSymbol={setDiagSymbol}
       />
-      <OpenOrdersTable orders={snapshot.orders} lastPrices={snapshot.lastPrices} alpacaLiveQuotes={snapshot.alpacaLiveQuotes} />
+      <OpenOrdersTable
+        orders={snapshot.orders}
+        lastPrices={snapshot.lastPrices}
+        alpacaLiveQuotes={snapshot.alpacaLiveQuotes}
+        onSelectSymbol={setDiagSymbol}
+      />
       <ProfitTimeline history={snapshot.equityHistory} />
       <AvgProfitRates history={snapshot.equityHistory} />
       <FilledOrdersTable orders={snapshot.orders} />

@@ -629,6 +629,9 @@ export class AccountEngine {
     // Today's session as 5-minute bars -- an intraday companion to the
     // live chart's 5-minute window, with the same fill markers on top.
     if (kind === "1d") return { bars: await market.historyBars(symbol, "1d", "5m") };
+    // Past week of sessions as 15-minute bars -- the diagnostic
+    // preview's week chart on the dashboard.
+    if (kind === "1w") return { bars: await market.historyBars(symbol, "5d", "15m") };
     if (kind === "20w") {
       const bars = await market.historyBars(symbol, "6mo", "1wk");
       return { bars: bars.slice(-20) };

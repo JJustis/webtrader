@@ -14,10 +14,12 @@ export function OpenOrdersTable({
   orders,
   lastPrices,
   alpacaLiveQuotes,
+  onSelectSymbol,
 }: {
   orders: OrderView[];
   lastPrices: Record<string, number>;
   alpacaLiveQuotes: Record<string, number>;
+  onSelectSymbol?: (symbol: string) => void;
 }) {
   const open = orders.filter((o) => o.status === "OPEN" || o.status === "PENDING_PARENT" || o.status === "SUBMITTING");
 
@@ -32,7 +34,15 @@ export function OpenOrdersTable({
           const alpacaLive = alpacaLiveQuotes[o.symbol];
           return (
             <Row key={o.id}>
-              <Cell>{o.symbol}</Cell>
+              <Cell>
+                {onSelectSymbol ? (
+                  <button type="button" className="symbol-link" onClick={() => onSelectSymbol(o.symbol)}>
+                    {o.symbol}
+                  </button>
+                ) : (
+                  o.symbol
+                )}
+              </Cell>
               <Cell color={o.side === "BUY" ? sellColor : buyColor}>{o.side}</Cell>
               <Cell>{o.shares}</Cell>
               <Cell>{o.limitPrice > 0 ? o.limitPrice.toFixed(2) : <span style={{ color: theme.fgDim }}>MKT</span>}</Cell>

@@ -36,7 +36,7 @@ export interface SymbolViewMessage {
   override: ManualOverrideEntry | null;
 }
 
-export type MarketDetailKind = "1d" | "20w" | "1y" | "all" | "news";
+export type MarketDetailKind = "1d" | "1w" | "20w" | "1y" | "all" | "news";
 
 // Message protocol between the main-thread Scheduler and an
 // AccountWorker (worker_thread). Deliberately plain, structured-

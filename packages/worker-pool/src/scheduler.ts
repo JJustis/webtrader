@@ -78,6 +78,7 @@ export class Scheduler {
   private static readonly DETAIL_TIMEOUT_MS = 25000;
   private static readonly CACHE_TTL_MS: Record<MarketDetailKind, number> = {
     "1d": 120_000,
+    "1w": 300_000,
     "20w": 300_000,
     "1y": 300_000,
     all: 300_000,

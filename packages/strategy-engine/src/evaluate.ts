@@ -60,6 +60,11 @@ export interface EvaluateDeps {
 
 const START_UP_GRACE_SEC = 900.0;
 const MIN_HOLD_SEC = 300.0;
+
+// Hard stop loss: when a position's unrealized loss reaches this many
+// dollars it is sold at market immediately (rule 0 in evaluateHolding),
+// never held for a recovery. Checked before every other exit rule.
+export const STOP_LOSS_DOLLARS = 5.0;
 const MIN_HOLD_STARTUP_SEC = 600.0;
 // The buy target is anchored to the lowest price actually traded in this
 // window, independent of the (configurable, up to one-hour) swing window.
@@ -148,29 +153,34 @@ export function evaluate(deps: EvaluateDeps): boolean {
     return false;
   }
 
-  const weeklyOk = deps.weeklyTrend !== "down" || confirmedDowntrend(deps.weeklyTrend);
+  const weeklyDown = deps.weeklyTrend === "down";
   const minSentiment = minBuySentiment(settings.aggressiveness);
   const momentum = recentMomentumPct(state, nowTs);
   const momentumOk = momentum <= effectiveMomentumGuard(tuner);
 
   if (
     !dataStale &&
+    !weeklyDown &&
     state.sentiment.score >= minSentiment &&
     hasPositionCapacity(deps.openPositionCount, effectiveMaxPositions(settings)) &&
     haveAvg &&
-    momentumOk &&
-    weeklyOk
+    momentumOk
   ) {
     return buyLow(deps, buyTriggerPrice, swingAvg, state.sentiment.score, haveHigh ? swingLow : 0.0, swingHigh, haveHigh);
   }
 
   const reasons: string[] = [];
   if (dataStale) reasons.push("data stale, no new entries");
-  if (state.sentiment.score < minSentiment) reasons.push(`sentiment ${state.sentiment.score}`);
+  if (weeklyDown) {
+    // A weekly downtrend outweighs every shorter signal: it nullifies
+    // the day trend and the 5-minute tape for buying, so a stock that
+    // is falling on the week is never bought at a low and left stuck
+    // falling, no matter how green its short-term chart looks.
+    reasons.push(`20-week trend is down (nullifies day/5m uptrends, sentiment weighted as ${Math.min(state.sentiment.score, -10).toFixed(1)})`);
+  } else if (state.sentiment.score < minSentiment) reasons.push(`sentiment ${state.sentiment.score}`);
   if (!hasPositionCapacity(deps.openPositionCount, effectiveMaxPositions(settings))) reasons.push("max positions reached");
   if (!haveAvg) reasons.push("not enough swing history");
   if (!momentumOk) reasons.push(`already climbing (${momentum >= 0 ? "+" : ""}${momentum.toFixed(2)}% last 20s)`);
-  if (!weeklyOk) reasons.push("20-week trend is down");
   log(`no buy: ${reasons.join(", ")}`);
   return false;
 }
@@ -192,6 +202,16 @@ function evaluateHolding(
 
   const tradeAge = nowTs - tradeOpenedTs;
   const tooYoung = tradeAge < settings.min_loss_exit_age_sec;
+
+  // 0. Hard $5 stop loss -- checked before every other rule and on
+  // every tick (positions re-tick as fast as new prices arrive, about
+  // every 3s), so a position that sinks to -$5 is dumped at market
+  // immediately: no min-hold age, no green-only rule, no waiting for
+  // the next full evaluation pass.
+  if (unrealized <= -STOP_LOSS_DOLLARS) {
+    sellAll(deps, sellPrice, pos, `hard stop loss -- unrealized ${unrealized.toFixed(2)} reached -$${STOP_LOSS_DOLLARS.toFixed(2)}, selling immediately`, true);
+    return true;
+  }
 
   // 1. Profit target. The limit is the lowest price that still earns the
   // target, so a small dip does not leave the order unfilled and it never

@@ -328,8 +328,8 @@ export function createAccountRoutes(
       const symbol = req.params.symbol.toUpperCase();
       const kind = req.params.kind;
       if (!SYMBOL_PATTERN.test(symbol)) return res.status(400).json({ error: "invalid symbol" });
-      if (kind !== "1d" && kind !== "20w" && kind !== "1y" && kind !== "all" && kind !== "news") {
-        return res.status(400).json({ error: "kind must be 1d, 20w, 1y, all, or news" });
+      if (kind !== "1d" && kind !== "1w" && kind !== "20w" && kind !== "1y" && kind !== "all" && kind !== "news") {
+        return res.status(400).json({ error: "kind must be 1d, 1w, 20w, 1y, all, or news" });
       }
       if (!scheduler.isRunning(account.id)) return res.status(409).json({ error: "start the account first" });
       try {

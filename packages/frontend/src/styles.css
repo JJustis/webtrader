@@ -378,3 +378,9 @@ table.data td.empty { color: var(--dim); text-align: center; padding: 18px; }
   font-weight: 600;
 }
 .symbol-link:hover { text-decoration: underline; }
+
+/* Dashboard diagnostic preview (opened by clicking a stock row) */
+.diag-strip { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; }
+.diag-strip .hint { color: var(--dim); }
+.chart-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.diag-sell { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; align-items: center; }

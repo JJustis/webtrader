@@ -69,6 +69,16 @@ describe("evaluate() -- buy side", () => {
     expect(buyOrders[0].limit_price).toBeCloseTo(100.0, 2); // 5-min low, not the hour low of $50
   });
 
+  it("a weekly downtrend nullifies day/5m uptrends -- no buy even with positive sentiment", () => {
+    const deps = makeDeps({ livePrice: 95, nowTs: 2000, weeklyTrend: "down" });
+    warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
+    deps.state.sentiment.score = 1; // strongly positive day/5m picture
+
+    const acted = evaluate(deps);
+    expect(acted).toBe(false);
+    expect(deps.broker.account.orders.length).toBe(0);
+  });
+
   it("does not buy when sentiment is below the minimum", () => {
     const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
     warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
@@ -127,6 +137,19 @@ describe("evaluate() -- holding a position, exits", () => {
     deps.state.openTradePeak = avgPrice;
   }
 
+  it("hard stop: a -$5 loss sells immediately at market, even young and red", () => {
+    const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
+    openPosition(deps, 100.5, 10); // unrealized = (95 - 100.5) * 10 = -$55, opened 1s ago
+    deps.state.openTradePeak = 101;
+
+    const acted = evaluate(deps);
+    expect(acted).toBe(true);
+    const sells = deps.broker.account.orders.filter((o) => o.side === "SELL");
+    expect(sells.length).toBe(1);
+    expect(sells[0].limit_price).toBe(0); // market order -- not a resting limit
+    expect(sells[0].note).toContain("hard stop loss");
+  });
+
   it("sells once unrealized profit hits the target", () => {
     const deps = makeDeps({ livePrice: 100.6, nowTs: 2000 });
     deps.settings.profit_lock_dollars = 5;
@@ -162,7 +185,7 @@ describe("evaluate() -- holding a position, exits", () => {
   });
 
   it("does not panic-sell at a loss (sells only complete green)", () => {
-    const deps = makeDeps({ livePrice: 94, nowTs: 2000 }); // -6% from avg_price 100, past panic_loss_pct
+    const deps = makeDeps({ livePrice: 99.6, nowTs: 2000 }); // -$4: red, under the -$5 hard stop
     openPosition(deps, 100, 10);
     deps.state.openTradeTs = deps.nowTs; // brand new position (0s old)
     const acted = evaluate(deps);
@@ -170,17 +193,20 @@ describe("evaluate() -- holding a position, exits", () => {
     expect(deps.broker.account.orders.filter((o) => o.side === "SELL")).toEqual([]);
   });
 
-  it("does not panic-sell on a large dollar loss either", () => {
-    const deps = makeDeps({ livePrice: 99.4, nowTs: 2000 }); // -60 dollars on 100 shares
+  it("a large dollar loss hits the -$5 hard stop and sells at market immediately", () => {
+    const deps = makeDeps({ livePrice: 99.4, nowTs: 2000 }); // -$60 on 100 shares
     openPosition(deps, 100, 100);
-    deps.state.openTradeTs = deps.nowTs;
+    deps.state.openTradeTs = deps.nowTs; // brand new: no age gate applies
     const acted = evaluate(deps);
-    expect(acted).toBe(false);
-    expect(deps.broker.account.orders.filter((o) => o.side === "SELL")).toEqual([]);
+    expect(acted).toBe(true);
+    const sells = deps.broker.account.orders.filter((o) => o.side === "SELL");
+    expect(sells.length).toBe(1);
+    expect(sells[0].limit_price).toBe(0); // market
+    expect(sells[0].note).toContain("hard stop loss");
   });
 
-  it("never sells at a loss while too young (under min_loss_exit_age_sec)", () => {
-    const deps = makeDeps({ livePrice: 99, nowTs: 2000 }); // -1%, not panic-level
+  it("never sells a shallow loss while too young (under min_loss_exit_age_sec)", () => {
+    const deps = makeDeps({ livePrice: 99.7, nowTs: 2000 }); // -$3, under the hard stop
     openPosition(deps, 100, 10);
     deps.state.openTradeTs = deps.nowTs - 10; // only 10s old, min_loss_exit_age_sec=300
     const acted = evaluate(deps);
@@ -188,8 +214,8 @@ describe("evaluate() -- holding a position, exits", () => {
     expect(deps.broker.account.orders.length).toBe(0);
   });
 
-  it("holds a losing position past 300s instead of resting a below-cost sell", () => {
-    const deps = makeDeps({ livePrice: 99, nowTs: 2000 });
+  it("holds a shallow losing position past 300s instead of resting a below-cost sell", () => {
+    const deps = makeDeps({ livePrice: 99.7, nowTs: 2000 }); // -$3, under the hard stop
     openPosition(deps, 100, 10);
     deps.state.openTradeTs = deps.nowTs - 301; // just past min_loss_exit_age_sec
     deps.state.openTradePeak = 100; // peak never exceeded avg_price -- no green exit available
@@ -199,7 +225,7 @@ describe("evaluate() -- holding a position, exits", () => {
   });
 
   it("rests a 300s stale-peak sell when the position was once in profit", () => {
-    const deps = makeDeps({ livePrice: 99, nowTs: 2000 });
+    const deps = makeDeps({ livePrice: 99.7, nowTs: 2000 }); // -$3 now, was up big
     openPosition(deps, 100, 10);
     deps.state.openTradeTs = deps.nowTs - 301;
     deps.state.openTradePeak = 105; // was once up $5/share

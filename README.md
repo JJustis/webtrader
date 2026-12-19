@@ -1,32 +1,71 @@
-# webtrader (c++traderonline)
+<div align="center">
 
-A self-hosted web app for automated stock trading. It is a TypeScript port of the desktop "C++ Trader": a Node.js backend runs one trading bot per account, and a React page shows what each bot is doing and lets you control it.
+# 📈 webtrader
 
-It can run as a pure simulation on Yahoo Finance prices, or copy its trades to an Alpaca paper or live account.
+### c++traderonline — the swing-hunting autotrader
 
-> **Read [Risks and limitations](#risks-and-limitations) before connecting a live account.** This software can place real-money orders. It comes with no guarantee of profit and is not financial advice.
+*A TypeScript port of the desktop "C++ Trader": one trading bot per account in its own worker thread, a React dashboard that shows every decision — and now a built-in **Simulation Lab** that replays the market to train itself.*
 
-## Features
+**Simulation on Yahoo prices · Alpaca paper mirroring · optional Alpaca live**
 
-- **Several trading accounts per user**, each running in its own worker thread.
-- **Three account types:** simulation only, Alpaca paper, or Alpaca live.
-- **Automatic strategy** that buys near recent lows and sells into recent highs, using price swings, news-headline sentiment and 20-week trend.
-- **Stock discovery** from Yahoo's trending list, with two sliders:
-  - *Feed aggressiveness* (1x to 5x): scan more trending stocks, more often, and allow more positions.
-  - *Stock diversifier* (off to 5x): also watch the stocks with the widest day range, without requiring positive news.
-- **Self-tuning:** a small genetic algorithm adjusts the buy buffer, cooldown and momentum guard from each account's closed trades.
-- **Manual control:** your own buy and sell prices per stock, limit orders, sell now, and a Panic button.
-- **Dashboard** with positions, open and filled orders, price charts, news, profit history and a leaderboard of paper accounts.
+</div>
 
-## Requirements
+> ⚠️ **Read [Risks and limitations](#risks-and-limitations) before connecting a live account.** This software can place real-money orders. It comes with no guarantee of profit and is **not financial advice**.
 
-- [Node.js](https://nodejs.org/) 20 or newer
-- An internet connection (prices and news come from Yahoo Finance)
-- Optional: [Alpaca](https://alpaca.markets/) API keys, for paper or live accounts
+---
 
-You do not need to install a database. The local setup downloads and runs its own PostgreSQL.
+## ✨ What makes it interesting
 
-## Quick start
+### 🔬 The Simulation Lab — replay the market before you trade it
+
+Hover **any ticker** on the dashboard and a preview pops up:
+
+- **Every possible buy/sell pair** the previous day's price action could have produced — a zig-zag pivot detector finds each spike down (buy) and spike up (sell), with penny-level noise folded away
+- **Highest achievable profit** ($/share) the window's swings could have captured, and the **swing grade** (% of value) — the wider the swings, the better the stock is graded for trading
+- **Spike-swing average**: the expected swing size, built from the previous day (weighted most) blended with the live 25-minute tape
+- **Arm swing trade** — type your own buy-low / sell-high / amount and the bot rests your orders, **overriding the auto strategy**
+- Switch windows: **current 24 hours · 5 days · 20 weeks**
+
+The same training data appears as **◇◆ blue diamonds** on every Price History chart in a stock tab — right next to your real fills, so you can see what the bot *should* have done versus what it did.
+
+### 🧬 A genetic algorithm that trains on everything it could have traded
+
+Most tuners learn only from trades that happened. This one doesn't:
+
+- **Every possible pair becomes a fitness sample.** Each ideal swing leg is replayed under the tuner's current genome — `buffer_pct`, `cooldown_sec`, `momentum_guard_pct` — and misses count against it: a guard that skips real swings scores zero, a cooldown that eats overlapping swings scores zero, a sloppy buffer captures less.
+- **"Start training"** turns any account into a self-training machine: it replays a **full week of 1-minute trading days**, performing the spike trades in dollars — buy each spike down, sell each spike up — for **every genome in the population**. One GA generation per replayed day, five generations per pass.
+- **The Simulation-only account type** hammers the previous day's full data every 30 seconds, turning over dozens of generations per hour.
+
+### ⏱️ Trades the spikes, not the noise
+
+- **20-minute market-open warmup** — the account watches the tape after the bell before its first automatic buys
+- **Spike-swing proportion gate** — a buy is only placed while the stock's live swings are within **±10%** of the expected swing average. A spike acting out of character is logged and skipped.
+- **Lowball entries anchored to the 20-minute low, highball exits into the 25-minute high**, with the GA's genes deciding how tight each side sits.
+
+### 🧭 Sentiment that tells the truth about direction
+
+Sentiment is a blend of news-keyword scoring, level-repeat analysis, and **trend grading**:
+
+- **Flat or up over the last 24 hours grades positive** — always above a stock that fell during the last trading day
+- **Down moves weigh 1.5× harder** than equal up moves — negative swings are no longer valued like positive ones
+- **A negative 20-week trend is a strong penalty**; a confirmed weekly uptrend is a bonus
+- **Swing width adds to the grade** — wide-swing stocks outrank penny-trend stocks, keeping buyability with the high earners
+
+### 🛡️ Guardrails
+
+- **Hard −$5/share stop loss** — positions past the threshold are sold at market immediately, ignoring every other rule
+- Daily realized-loss kill switch, per-stock concentration caps, buy rate limits, and a **Panic button** (cancels everything, sells at market, disables trading)
+- Protective and user-commanded orders (panic, sell-now, your manual prices) always fill — the green-only rule only constrains the strategy's own exits
+
+### 🖥️ A dashboard that shows its work
+
+Live price charts (**amber LIVE scheme with a pulsing dot when the market's open**, green/red when closed), trade timelines (click any SELL fill for the buy-to-sell story: hold time, entry position, what the price did after exit), positions and order tables, per-stock diagnostics, equity history, and a leaderboard of paper accounts.
+
+---
+
+## 🚀 Quick start
+
+**Requirements:** [Node.js](https://nodejs.org/) 20+, internet (prices/news come from Yahoo Finance). Optional: [Alpaca](https://alpaca.markets/) API keys. No database install — the app runs its own embedded PostgreSQL.
 
 ### Windows
 
@@ -35,17 +74,11 @@ install.bat
 run.bat
 ```
 
-`install.bat` installs the dependencies and builds every package. `run.bat` starts the backend and the frontend in two windows. Close both windows to stop.
+`install.bat` installs dependencies and builds every package. `run.bat` starts the backend and frontend, then open **http://localhost:3737**.
 
-Then open **http://localhost:3737**.
+> **`run.bat` turns live trading on** (`ALLOW_LIVE_TRADING=1`). Set it to `0` to keep real-money orders blocked.
 
-> **`run.bat` turns live trading on** (`ALLOW_LIVE_TRADING=1`). To keep it off, change that to `ALLOW_LIVE_TRADING=0` in `run.bat`.
-
-`run.bat` also tries to open `https://secupgrade.com/c++traderonline/`, the author's own address. On another machine, use the localhost address above.
-
-### Linux and macOS
-
-There is no script for these, and they have not been checked. The same steps by hand are:
+### Linux / macOS (untested, by hand)
 
 ```sh
 npm install
@@ -55,109 +88,64 @@ ALLOW_LIVE_TRADING=0 node packages/api-server/dist/devMain.js
 
 Then open http://localhost:3737.
 
-## First use
+---
 
-1. **Register** a login (email, and a password of at least 8 characters). New logins can only be created from the computer running the app.
-2. **Create a trading account** and choose its type and starting cash.
+## 📖 First use
 
-   | Type | Prices | Orders sent to Alpaca |
+1. **Register** a login (email + password of 8+ characters). New logins can only be created from the computer running the app.
+2. **Create a trading account** and pick its type:
+
+   | Type | Prices | Orders |
    |---|---|---|
-   | `yahoo_only` | Yahoo | None (simulation) |
-   | `paper_mirror` | Yahoo | Paper account |
-   | `live_mirror` | Yahoo | **Live account, real money** |
+   | `yahoo_only` — **Simulation only (trains the GA)** | Yahoo | None — pure simulation & GA training |
+   | `paper_mirror` | Yahoo | Mirrored to your Alpaca **paper** account |
+   | `live_mirror` | Yahoo | Mirrored to your Alpaca **live** account — **real money** |
 
-3. For an Alpaca account, **add your API keys** first.
-4. Press **Start**, then switch on **Automatic trading**. It is off for new accounts. You can also add stocks yourself and set your own prices.
+3. For an Alpaca account, add your API keys first.
+4. Press **Start**, switch on **Automatic trading** (off by default), add stocks, set your own prices — or hit **Start training** and let it study the week first.
 
-A paper account can later be switched to live from the app, if live trading is enabled on the server.
+---
 
-## How it works
+## ⚙️ How it works
 
-Every 3 seconds, each running account checks its watched stocks (30 at most).
+Every 3 seconds each running account checks its watchlist (**up to 300 symbols**, priority-tiered ticking — your own stocks and active positions are checked far more often than discovery picks).
 
-The bot decides and records each fill **locally**, using the Yahoo price. For Alpaca accounts it then sends a matching **market order**. The price you get at Alpaca can therefore differ from the price the app shows. If Alpaca rejects an order, the app pauses new buys and shows a warning.
+Decisions and fills are computed **locally** against the Yahoo price; Alpaca accounts then receive a matching market order. If Alpaca rejects one, buys pause automatically and a warning shows. Nothing trades when a stock hasn't printed in 3 minutes (market closed), and unfilled orders expire at day's end.
 
-No orders are placed or filled when a stock has had no trade for 3 minutes, such as when the market is closed. Unfilled orders expire at the end of the day.
+**Default settings:** $1,000 per trade · 5 max positions (× feed aggressiveness) · $0.50 sell-at-profit · 3% take-profit · aggressiveness 0.3.
+**Fixed limits:** no stock over 50% of equity · max 10 buys/minute · daily realized-loss kill switch · **−$5/share hard stop**.
 
-### Default settings
+## ⚠️ Risks and limitations
 
-| Setting | Default |
-|---|---|
-| Amount per trade | $1,000 |
-| Maximum positions | 5 (multiplied by feed aggressiveness) |
-| Sell at profit | $0.50 |
-| Take profit | 3% |
-| Aggressiveness (0 to 1) | 0.3 |
-
-Fixed safety limits:
-
-- No single stock may exceed 50% of account equity.
-- No more than 10 new buys per minute.
-- New buys stop after $500 of realized loss in a day (see below for why this rarely applies).
-
-## Risks and limitations
-
-- **It does not sell at a loss.** A sell completes only when the price is above your average cost. There is no working stop-loss, and a falling stock is held for as long as it stays below cost.
-- **This also applies to "sell now" and the Panic button.** They cancel orders and turn off automatic trading, but a position that is under water is not sold at that moment. The sell order waits for the price to recover, and expires at the end of the day.
-- **The daily loss limit will rarely, if ever, trigger,** because it counts realized losses and the rule above prevents them. Unrealized losses are not limited.
-- **The simulation is optimistic.** It assumes you are filled at the observed price, with no spread, slippage or fees. Losses that are never realized do not show in realized profit, so check equity.
-- **Yahoo Finance's endpoints are unofficial.** They can be rate limited, delayed or changed without notice.
+- **The simulation is optimistic.** Fills are assumed at the observed price — no spread, slippage or fees. The backtest is a replay, not a promise: past swings don't guarantee future ones.
+- **Losses happen.** The −$5/share hard stop caps single-position damage but not a portfolio-wide drawdown; the daily kill switch only counts *realized* losses.
+- **Yahoo Finance's endpoints are unofficial** — they can be rate limited, delayed or changed without notice.
 - **Headline sentiment is simple keyword matching.**
+- **The local server listens on your whole network over plain HTTP.** Don't expose port 3737 or 54329 to the internet; use an HTTPS proxy or `HOST=127.0.0.1`.
 
-To get out of a losing position on a live account, sell it directly in Alpaca.
-
-## Configuration
-
-Environment variables for the local server (`devMain.js`):
+## 🔧 Configuration
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `PORT` | `3737` | Web server port |
-| `HOST` | `0.0.0.0` | Listens on all network interfaces. Use `127.0.0.1` to keep it local |
-| `ALLOW_LIVE_TRADING` | **on** | Set to `0` to block real-money trading |
+| `HOST` | `0.0.0.0` | Use `127.0.0.1` to keep it local |
+| `ALLOW_LIVE_TRADING` | **on** | Set `0` to block real-money trading |
 | `JWT_SECRET` | generated | Signs login sessions |
 | `MASTER_ENCRYPTION_KEY` | generated | Encrypts stored Alpaca keys |
+| `CPPTRADER_PGDATA` | `trader/.pgdata` | Embedded Postgres data directory |
 
-### Where data is kept
+**Where data lives:** secrets in `~/.cpptrader/secrets.json` (delete it and stored keys become unreadable); the embedded database in `trader/.pgdata` — back that folder up if you care about account history.
 
-- **Secrets:** `~/.cpptrader/secrets.json`, created on first run. If you delete it, everyone is logged out and saved Alpaca keys can no longer be read.
-- **Database:** `/var/tmp/cpptrader-pgdata` (on Windows, `\var\tmp\cpptrader-pgdata` on the current drive). Some systems clean `/var/tmp`, so back it up if you care about the history.
+**Production:** `packages/api-server/dist/main.js` runs against your own PostgreSQL (`DATABASE_URL`, `JWT_SECRET`, `MASTER_ENCRYPTION_KEY` required; live trading off unless `ALLOW_LIVE_TRADING=1`; `CORS_ORIGIN` for other origins). It serves the API only — host `packages/frontend/dist` separately.
 
-### HTTPS for the development server
+## 🔒 Security
 
-The Vite server on port 5173 uses HTTPS if it finds a certificate and key. It looks in XAMPP's default folders, or at `VITE_SSL_CERT` and `VITE_SSL_KEY`. Its allowed host names are listed in `packages/frontend/vite.config.ts`; add yours there.
+Passwords are bcrypt-hashed · Alpaca keys are AES-256-GCM encrypted and never returned to the browser · failed logins are rate limited · sessions die if the user record disappears · registration is localhost-only.
 
-### Production
+---
 
-`packages/api-server/dist/main.js` runs against your own PostgreSQL. It requires `DATABASE_URL`, `JWT_SECRET` and `MASTER_ENCRYPTION_KEY`, listens on `127.0.0.1:3000` by default, and keeps live trading off unless `ALLOW_LIVE_TRADING=1`. Set `CORS_ORIGIN` for other web origins. It serves the API only, so host `packages/frontend/dist` separately.
+<div align="center">
 
-## Security
+*Paper trading is a game. Live trading is not. Play accordingly.*
 
-- Passwords are hashed with bcrypt.
-- Alpaca keys are encrypted with AES-256-GCM and are never sent back to the browser.
-- Failed logins are rate limited.
-- The local server listens on your whole network over plain HTTP. Do not expose port 3737 to the internet; put it behind an HTTPS proxy or set `HOST=127.0.0.1`.
-- The local database uses a fixed development password. Do not expose port 54329.
-
-## Project layout
-
-| Package | Contents |
-|---|---|
-| `packages/shared` | Data models and strategy settings |
-| `packages/strategy-engine` | Trading decisions, local broker, risk checks, tuner, discovery |
-| `packages/market-data` | Yahoo Finance client and cache |
-| `packages/broker-adapter` | Alpaca API client |
-| `packages/worker-pool` | One worker thread per trading account |
-| `packages/api-server` | Express API, login, database and migrations |
-| `packages/frontend` | React and Vite web page |
-
-Use the `install.bat`, `run.bat` and `package.json` in the repository root. The copies inside `packages/` are older.
-
-## Development
-
-```sh
-npm run build   # build every package
-npm test        # run the tests (build first)
-```
-
-For frontend work, run `npx vite` in `packages/frontend` while the backend is running. Run `npm run build` again to update the page served on port 3737.
+</div>

@@ -245,13 +245,15 @@ function evaluateHolding(
   const tradeAge = nowTs - tradeOpenedTs;
   const tooYoung = tradeAge < settings.min_loss_exit_age_sec;
 
-  // 0. Hard $5 stop loss -- checked before every other rule and on
+  // 0. Hard stop loss -- checked before every other rule and on
   // every tick (positions re-tick as fast as new prices arrive, about
-  // every 3s), so a position that sinks to -$5 is dumped at market
-  // immediately: no min-hold age, no green-only rule, no waiting for
-  // the next full evaluation pass.
-  if (unrealized <= -STOP_LOSS_DOLLARS) {
-    sellAll(deps, sellPrice, pos, `hard stop loss -- unrealized ${unrealized.toFixed(2)} reached -$${STOP_LOSS_DOLLARS.toFixed(2)}, selling immediately`, true);
+  // every 3s), so a position that sinks to the configured per-share
+  // loss is dumped at market immediately: no min-hold age, no
+  // green-only rule, no waiting for the next full evaluation pass.
+  // stop_loss_dollars = 0 disables the hard stop entirely.
+  const stopDollars = settings.stop_loss_dollars;
+  if (stopDollars > 0 && unrealized <= -stopDollars) {
+    sellAll(deps, sellPrice, pos, `hard stop loss -- unrealized ${unrealized.toFixed(2)} reached -$${stopDollars.toFixed(2)}/share, selling immediately`, true);
     return true;
   }
 

@@ -178,6 +178,34 @@ describe("evaluate() -- holding a position, exits", () => {
     expect(sells[0].note).toContain("hard stop loss");
   });
 
+  it("hard stop threshold is configurable per share", () => {
+    // -$2.50/share stop: a shallower loss already fires.
+    const deps = makeDeps({ livePrice: 99.5, nowTs: 2000 });
+    deps.settings.stop_loss_dollars = 2.5;
+    openPosition(deps, 100, 10); // unrealized = (99.5 - 100) * 10 = -$5 (=-$0.50/share)
+    deps.state.openTradePeak = 100;
+
+    const acted = evaluate(deps);
+    expect(acted).toBe(true);
+    const sells = deps.broker.account.orders.filter((o) => o.side === "SELL");
+    expect(sells.length).toBe(1);
+    expect(sells[0].note).toContain("-$2.50/share");
+  });
+
+  it("stop_loss_dollars = 0 disables the hard stop entirely", () => {
+    const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
+    deps.settings.stop_loss_dollars = 0;
+    openPosition(deps, 100.5, 10); // -$55 unrealized, young and deep red
+    deps.state.openTradePeak = 101;
+
+    const acted = evaluate(deps);
+    // No hard-stop sell. (Other exit rules still apply on their own
+    // terms; a young red position qualifies for none of them.)
+    const stopSells = deps.broker.account.orders.filter((o) => o.side === "SELL" && o.note.includes("hard stop"));
+    expect(stopSells.length).toBe(0);
+    expect(acted).toBe(deps.broker.account.orders.length > 0);
+  });
+
   it("sells once unrealized profit hits the target", () => {
     const deps = makeDeps({ livePrice: 100.6, nowTs: 2000 });
     deps.settings.profit_lock_dollars = 5;

@@ -17,9 +17,22 @@ import {
   maybeDiversify,
   maybeRefreshWeeklyTrend,
   newSymbolState,
+  replayDayTrades,
   scoreHeadlines,
+  type ReplayResult,
 } from "@cpptrader/strategy-engine";
 import { AlpacaAdapter, AlpacaNoSharesError } from "@cpptrader/broker-adapter";
+import {
+  levelRepeatBonus,
+  levelRepeatStats,
+  idealSwingTrades,
+  simulateSwingLegs,
+  swingAverageStats,
+  trendSentimentScore,
+  MARKET_OPEN_WAIT_SEC,
+  type SwingAverageStats,
+} from "@cpptrader/strategy-engine";
+import type { BacktestLeg } from "./protocol.js";
 import type { MarketDetailKind, SymbolViewMessage } from "./protocol.js";
 
 export type StrategyVariant = "paper_mirror" | "live_mirror" | "yahoo_only";
@@ -68,6 +81,7 @@ export interface EngineState {
   // discovery picks when the watchlist is full.
   userSymbols?: string[];
   overrides?: Record<string, ManualOverrideEntry>; // the user's own prices per symbol
+  training?: boolean; // GA training mode (Start training toggle)
 }
 
 export interface AccountEngineConfig {
@@ -114,6 +128,100 @@ export class AccountEngine {
   private lastLogByKey = new Map<string, string>();
   private lastEquitySampleTs = 0;
   private flatTrendBarsCache = new Map<string, { bars: Bar[]; fetchedTs: number }>();
+  private levelBarsCache = new Map<string, { bars: Bar[]; fetchedTs: number }>();
+  private lastSimTrainTs = new Map<string, number>();
+  // When the current market session opened (first traded tick after a
+  // closed stretch). Drives the 20-minute market-open warmup.
+  private sessionStartTs = 0;
+  private lastSpikeStatsTs = new Map<string, number>();
+  private spikeStatsCache = new Map<string, SwingAverageStats | null>();
+  // GA training mode (the Start training toggle): replays the FULL
+  // previous trading days of 1-minute bars, performing the trades at
+  // each spike down (buy) and spike up (sell), and evolves the GA on
+  // every replayed day.
+  private training = false;
+  private lastTrainingRunTs = new Map<string, number>();
+
+  setTraining(on: boolean): void {
+    if (this.training === on) return;
+    this.training = on;
+    this.config.log(on ? "GA training ON -- replaying the previous trading days at every spike" : "GA training OFF");
+  }
+
+  isTraining(): boolean {
+    return this.training;
+  }
+
+  // One training pass per symbol every 15 minutes: fetch a full week
+  // of 1-minute bars, split it into trading days, and replay EVERY
+  // day start to finish -- buy at each spike down, sell at each spike
+  // up -- for every genome in the GA population. One generation per
+  // replayed day, so a single pass evolves the GA five generations on
+  // a week of real trading data.
+  private async trainingTick(symbol: string, nowTs: number): Promise<void> {
+    const last = this.lastTrainingRunTs.get(symbol) ?? 0;
+    if (nowTs - last < 900.0) return;
+    this.lastTrainingRunTs.set(symbol, nowTs);
+    try {
+      const bars = await this.config.market.historyBars(symbol, "5d", "1m");
+      if (bars.length < 60) return;
+      // Split into trading days by UTC day boundary.
+      const days = new Map<number, Bar[]>();
+      for (const b of bars) {
+        const day = Math.floor(b.t / 86400);
+        const list = days.get(day);
+        if (list) list.push(b);
+        else days.set(day, [b]);
+      }
+      const sorted = [...days.values()].sort((a, b) => a[0].t - b[0].t); // oldest first
+      const genomes = this.tuner.populationView();
+      const tradeDollars = this.config.settings.trade_dollars;
+      for (const dayBars of sorted) {
+        if (dayBars.length < 60) continue;
+        const captures: number[] = [];
+        let best: ReplayResult | null = null;
+        for (const g of genomes) {
+          const r = replayDayTrades(dayBars, g, tradeDollars);
+          captures.push(r.capture);
+          if (!best || r.totalPnl > best.totalPnl) best = r;
+        }
+        this.tuner.trainOnDay(captures);
+        const day = new Date(dayBars[0].t * 1000).toISOString().slice(0, 10);
+        if (best && best.trades.length > 0) {
+          this.logOnChange(
+            symbol,
+            `training ${day}: ${best.trades.length} spike trades replayed (${best.trades[0].shares} shares each), +$${best.totalPnl.toFixed(2)} best replay, ${(best.capture * 100).toFixed(0)}% captured -- GA generation ${this.tuner.generationNumber()}`
+          );
+        }
+      }
+    } catch {
+      // History hiccups just skip this pass.
+    }
+  }
+
+  // Seconds left in the market-open warmup: the account watches the
+  // tape for MARKET_OPEN_WAIT_SEC after open before its first
+  // automatic buys. 0 once the wait is over.
+  private buyWarmupRemainingSec(nowTs: number): number {
+    if (this.sessionStartTs <= 0) return 0; // never saw a fresh open (e.g. started mid-session)
+    const elapsed = nowTs - this.sessionStartTs;
+    return elapsed >= MARKET_OPEN_WAIT_SEC ? 0 : MARKET_OPEN_WAIT_SEC - elapsed;
+  }
+
+  // Spike-swing expectation for the proportion gate, recomputed at
+  // most once a minute per symbol from the previous day's cached bars
+  // and the symbol's live tick tape.
+  private spikeAvgFor(symbol: string, nowTs: number): SwingAverageStats | null {
+    const last = this.lastSpikeStatsTs.get(symbol) ?? 0;
+    if (nowTs - last >= 60.0 || !this.spikeStatsCache.has(symbol)) {
+      this.lastSpikeStatsTs.set(symbol, nowTs);
+      const prevDayBars = this.levelBarsCache.get(symbol)?.bars ?? [];
+      const state = this.symbolStates.get(symbol);
+      const ticks = state ? state.priceHistory : [];
+      this.spikeStatsCache.set(symbol, prevDayBars.length > 0 ? swingAverageStats(prevDayBars, ticks, nowTs) : null);
+    }
+    return this.spikeStatsCache.get(symbol) ?? null;
+  }
   private static readonly EQUITY_SAMPLE_INTERVAL_SEC = 30.0;
 
   constructor(private config: AccountEngineConfig) {
@@ -160,6 +268,7 @@ export class AccountEngine {
     this.mirrorWarningText = state.mirrorWarning;
     for (const [symbol, o] of Object.entries(state.overrides ?? {})) this.config.manualOverrides.set(symbol, o);
     for (const s of state.userSymbols ?? []) this.userSymbols.add(s);
+    this.training = state.training ?? false;
   }
 
   exportState(): EngineState {
@@ -186,6 +295,7 @@ export class AccountEngine {
       mirrorWarning: this.mirrorWarningText,
       userSymbols: Array.from(this.userSymbols),
       overrides: this.listOverrides(),
+      training: this.training,
     };
   }
 
@@ -378,7 +488,11 @@ export class AccountEngine {
   maybeSampleEquity(nowTs: number): { ts: number; equity: number; realizedPnl: number } | null {
     if (nowTs - this.lastEquitySampleTs < AccountEngine.EQUITY_SAMPLE_INTERVAL_SEC) return null;
     this.lastEquitySampleTs = nowTs;
-    return { ts: nowTs, equity: this.equity(), realizedPnl: this.broker.account.realized_pnl };
+    const equity = this.equity();
+    // Never record a corrupt sample (NaN/Infinity would make the
+    // frontend chart dive to zero until the next good sample).
+    if (!Number.isFinite(equity)) return null;
+    return { ts: nowTs, equity, realizedPnl: this.broker.account.realized_pnl };
   }
 
   openSymbol(symbol: string, byUser = false): void {
@@ -610,7 +724,7 @@ export class AccountEngine {
   // Manual limit order from the stock tab.
   submitManualOrder(symbol: string, side: OrderSide, shares: number, limitPrice: number, nowTs: number): void {
     try {
-      this.broker.submitLimit(symbol, side, shares, limitPrice, `manual (${side.toLowerCase()} limit)`, nowTs);
+      this.broker.submitLimit(symbol, side, shares, limitPrice, `manual (${side.toLowerCase()} limit)`, nowTs, false, true);
       this.config.log(`MANUAL ${side} ${shares} ${symbol} limit @ $${limitPrice.toFixed(2)}`);
     } catch (e) {
       this.config.log(`MANUAL ${side} failed ${symbol}: ${(e as Error).message}`);
@@ -620,6 +734,45 @@ export class AccountEngine {
   resetTuner(): void {
     this.tuner.reset();
     this.config.log("GA manually reset");
+  }
+
+  // Swing backtest for the Simulation Lab: replay previous trends and
+  // report the ideal buy/sell points plus the maximum profit the
+  // window could have produced. 24h = the current 24 hours of 5-minute
+  // bars, 1w = 5 days, 20w = 20 weeks. Also returns the spike-swing
+  // expectation (previous day vs last 25 minutes) when measurable.
+  async runBacktest(
+    symbol: string,
+    kind: "1w" | "20w" | "24h"
+  ): Promise<{
+    maxProfit: number;
+    maxProfitPct: number;
+    legs: BacktestLeg[];
+    bars: Bar[];
+    swingAvg: SwingAverageStats | null;
+  }> {
+    let bars: Bar[];
+    if (kind === "24h") {
+      const cached = this.levelBarsCache.get(symbol);
+      bars = cached && Date.now() / 1000 - cached.fetchedTs < 3600 ? cached.bars : await this.config.market.historyBars(symbol, "5d", "5m");
+      this.levelBarsCache.set(symbol, { bars, fetchedTs: Date.now() / 1000 });
+      const dayAgo = Date.now() / 1000 - 86400;
+      const window = bars.filter((b) => b.t >= dayAgo);
+      const result = idealSwingTrades(window);
+      const state = this.symbolStates.get(symbol);
+      const swingAvg = state ? swingAverageStats(bars, state.priceHistory, Date.now() / 1000) : null;
+      return { maxProfit: result.maxProfit, maxProfitPct: result.maxProfitPct, legs: result.legs, bars: window, swingAvg };
+    }
+    if (kind === "1w") {
+      const cached = this.levelBarsCache.get(symbol);
+      bars = cached && Date.now() / 1000 - cached.fetchedTs < 3600 ? cached.bars : await this.config.market.historyBars(symbol, "5d", "5m");
+      this.levelBarsCache.set(symbol, { bars, fetchedTs: Date.now() / 1000 });
+    } else {
+      bars = await this.config.market.historyBars(symbol, "6mo", "1wk");
+      bars = bars.slice(-20);
+    }
+    const result = idealSwingTrades(bars);
+    return { maxProfit: result.maxProfit, maxProfitPct: result.maxProfitPct, legs: result.legs, bars, swingAvg: null };
   }
 
   // Lazy history/news for the stock tab sections.
@@ -695,6 +848,13 @@ export class AccountEngine {
       this.logOnChange(symbol, "market closed or no recent trades -- waiting");
       return false;
     }
+    // Fresh session open: a symbol just came back after a closed
+    // stretch and the last open was seen long ago. This restarts the
+    // market-open warmup clock.
+    if (this.closedMarkets.has(symbol) && nowTs - this.sessionStartTs > 6 * 3600) {
+      this.sessionStartTs = nowTs;
+      this.logOnChange(symbol, `market open -- watching the tape ${Math.round(MARKET_OPEN_WAIT_SEC / 60)} minutes before first buys`);
+    }
     this.closedMarkets.delete(symbol);
     const dataStale = nowTs - quote.fetched_at > 90.0;
     if (!dataStale) this.broker.process(symbol, quote.price, nowTs);
@@ -707,7 +867,19 @@ export class AccountEngine {
       );
       return true;
     }
+    // GA training mode runs regardless of the autotrading switch --
+    // it is a paper replay, it never places live orders.
+    if (this.training) {
+      await this.trainingTick(symbol, nowTs);
+    }
     if (!this.config.settings.enabled) return false;
+
+    // Simulation-only accounts exist to train the GA: every 30s per
+    // symbol, replay the FULL previous day of 1-minute bars and evolve
+    // one generation against every possible buy/sell pair it contains.
+    if (this.config.variant === "yahoo_only") {
+      await this.simulationTrainingTick(symbol, nowTs);
+    }
 
     const flatTrendBars = await this.getFlatTrendBarsIfDue(symbol, nowTs);
     await maybeRefreshWeeklyTrend(state, symbol, this.config.market, nowTs, this.config.log);
@@ -728,6 +900,8 @@ export class AccountEngine {
       flatTrendBars,
       weeklyTrend: state.weeklyTrend,
       openPositionCount: this.openPositionCount(symbol),
+      buyWarmupRemainingSec: this.buyWarmupRemainingSec(nowTs),
+      spikeAvg: this.spikeAvgFor(symbol, nowTs),
       log: (msg) => this.logOnChange(symbol, msg),
     };
     return evaluate(deps);
@@ -740,6 +914,82 @@ export class AccountEngine {
       scoreHeadlines(state.sentiment, await this.config.market.news(symbol, 10));
     } catch {
       // News is optional; the score stays as it was.
+    }
+    await this.refreshLevelRepeats(state, symbol, nowTs);
+  }
+
+  // Re-learn the level-repeat sentiment bonus from the intraday
+  // timeline roughly every hour (the 5-minute bar history is not
+  // cheap). The bonus counts how many times the price reached the
+  // previous day's low/high zone and the SAME trend repeated away from
+  // it -- the more repeats, the more sentiment leans toward trading it.
+  private async refreshLevelRepeats(state: SymbolState, symbol: string, nowTs: number): Promise<void> {
+    const cached = this.levelBarsCache.get(symbol);
+    if (cached && nowTs - cached.fetchedTs < 3600.0) return;
+    try {
+      // 5 days of 5-minute bars: today's extremes AND yesterday's
+      // low/high both show up as repeatable levels.
+      const bars = await this.config.market.historyBars(symbol, "5d", "5m");
+      this.levelBarsCache.set(symbol, { bars, fetchedTs: nowTs });
+      state.sentiment.bounce = levelRepeatBonus(levelRepeatStats(bars));
+      state.sentiment.trend = trendSentimentScore(bars, state.weeklyTrend);
+      await this.trainSwingCapture(symbol, nowTs);
+    } catch {
+      // History is optional; the bonus stays as it was.
+    }
+  }
+
+  // Simulation-only account training: replay the previous day of
+  // trading start to finish, find EVERY possible buy/sell pair in it,
+  // score EVERY genome in the GA population against those pairs, and
+  // evolve one generation. Runs per symbol every 30s, so the GA turns
+  // over many generations per hour and learns to trade each down and
+  // up -- lowball entries and highball exits that fill faster.
+  private async simulationTrainingTick(symbol: string, nowTs: number): Promise<void> {
+    const last = this.lastSimTrainTs.get(symbol) ?? 0;
+    if (nowTs - last < 30.0) return;
+    this.lastSimTrainTs.set(symbol, nowTs);
+    try {
+      // Two trading days of 1-minute bars: the newest day is today;
+      // the bars before it are the previous day start to finish.
+      const bars = await this.config.market.historyBars(symbol, "2d", "1m");
+      if (bars.length < 60) return;
+      const dayStart = Math.floor(bars[bars.length - 1].t / 86400) * 86400;
+      const prevDay = bars.filter((b) => b.t < dayStart);
+      if (prevDay.length < 60) return;
+      const sim = idealSwingTrades(prevDay);
+      if (sim.legs.length === 0) return;
+      const avg = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
+      const captures = this.tuner.populationView().map((g) => avg(simulateSwingLegs(sim.legs, g).map((o) => o.capture)));
+      this.tuner.trainOnDay(captures);
+      this.logOnChange(
+        symbol,
+        `simulation training: ${sim.legs.length} possible buy/sell pairs replayed from the previous day, GA generation ${this.tuner.generationNumber()}`
+      );
+    } catch {
+      // History hiccups just skip this pass.
+    }
+  }
+
+  // Feeds the GA with EVERY possible buy/sell pair of the previous
+  // day of trading -- not just the trades the account actually made.
+  // Each ideal swing leg is replayed under the tuner's current genome
+  // (buffer/cooldown/momentum guard) and its capture ratio becomes a
+  // fitness sample, so the GA evolves toward genomes that catch wide
+  // swings efficiently rather than penny-to-penny trends.
+  private async trainSwingCapture(symbol: string, nowTs: number): Promise<void> {
+    const bars = this.levelBarsCache.get(symbol)?.bars;
+    if (!bars) return;
+    const dayAgo = nowTs - 86400;
+    const lastDay = idealSwingTrades(bars.filter((b) => b.t >= dayAgo));
+    if (lastDay.legs.length === 0) return;
+    const outcomes = simulateSwingLegs(lastDay.legs, this.tuner.current());
+    for (const o of outcomes) this.tuner.recordSwingCapture(o.capture);
+    if (outcomes.length > 0) {
+      const avg = outcomes.reduce((n, o) => n + o.capture, 0) / outcomes.length;
+      this.config.log(
+        `GA swing training ${symbol}: ${outcomes.length} possible buy/sell pairs replayed, avg capture ${(avg * 100).toFixed(0)}%`
+      );
     }
   }
 

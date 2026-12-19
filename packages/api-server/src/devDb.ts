@@ -1,6 +1,7 @@
 import { existsSync, rmSync } from "node:fs";
 import net from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import EmbeddedPostgres from "embedded-postgres";
 
 // Zero-install local Postgres for development/testing -- downloads
@@ -21,7 +22,13 @@ import EmbeddedPostgres from "embedded-postgres";
 // binary itself. /var/tmp is traversable by any user and survives
 // reboots (unlike /tmp on some systems), making it a safe, portable
 // choice for this specific need.
-const DATA_DIR = "/var/tmp/cpptrader-pgdata";
+// -- now INSIDE the project folder: the Postgres binaries can no
+// longer create files in C:\var\tmp on this machine (permission
+// denied), while the project folder demonstrably works. Override with
+// CPPTRADER_PGDATA if you need it elsewhere. Copy the old
+// C:\var\tmp\cpptrader-pgdata here once to keep the account history.
+const thisDir = dirname(fileURLToPath(import.meta.url)); // packages/api-server/dist
+const DATA_DIR = process.env.CPPTRADER_PGDATA ?? join(thisDir, "../../..", ".pgdata");
 
 export const DEV_DB_PORT = 54329; // unlikely to collide with a real system Postgres on 5432
 export const DEV_DB_USER = "cpptrader";

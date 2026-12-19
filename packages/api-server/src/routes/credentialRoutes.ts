@@ -1,11 +1,12 @@
 import { Router, Response } from "express";
 import { CredentialRepository } from "../db/credentialRepository.js";
+import { UserRepository } from "../db/userRepository.js";
 import { requireAuth, AuthedRequest } from "../middleware/requireAuth.js";
 import { asyncRoute } from "../middleware/errors.js";
 
-export function createCredentialRoutes(creds: CredentialRepository, jwtSecret: string): Router {
+export function createCredentialRoutes(creds: CredentialRepository, jwtSecret: string, users?: UserRepository): Router {
   const router = Router();
-  router.use(requireAuth(jwtSecret));
+  router.use(requireAuth(jwtSecret, users ? (id) => users.findById(id).then((u) => u !== null) : undefined));
 
   // Set/replace this user's Alpaca credentials for paper or live.
   // Never returns the stored key/secret back to the client in any

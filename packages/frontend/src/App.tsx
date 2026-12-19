@@ -461,7 +461,7 @@ function NewAccount({
         <label className="field">
           Type
           <select value={variant} onChange={(e) => setVariant(e.target.value as AccountSummary["strategyVariant"])}>
-            <option value="yahoo_only">Simulation only (no Alpaca)</option>
+            <option value="yahoo_only">Simulation only (trains the GA, no Alpaca)</option>
             <option value="paper_mirror">Copy to Alpaca paper (needs keys)</option>
             <option value="live_mirror" disabled={!allowLiveTrading}>
               {allowLiveTrading ? "Alpaca live (real money)" : "Alpaca live, real money (disabled)"}

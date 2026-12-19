@@ -83,8 +83,8 @@ export async function maybeDiscover(deps: DiscoveryDeps): Promise<void> {
       if (s !== 0 && hitHeadline === "") hitHeadline = item.title;
       delta += s;
     }
-    const score = state.sentiment.score + delta;
-    state.sentiment.score = score;
+    const score = state.sentiment.score + (state.sentiment.bounce ?? 0) + (state.sentiment.trend ?? 0) + delta;
+    state.sentiment.score = state.sentiment.score + delta;
     if (hitHeadline !== "") state.sentiment.headline = hitHeadline;
     state.lastResearchTs = deps.nowTs;
 
@@ -173,8 +173,8 @@ export async function maybeDiscoverVolatile(deps: DiscoveryDeps): Promise<void> 
       if (s !== 0 && hitHeadline === "") hitHeadline = item.title;
       delta += s;
     }
-    const score = state.sentiment.score + delta;
-    state.sentiment.score = score;
+    const score = state.sentiment.score + (state.sentiment.bounce ?? 0) + (state.sentiment.trend ?? 0) + delta;
+    state.sentiment.score = state.sentiment.score + delta;
     if (hitHeadline !== "") state.sentiment.headline = hitHeadline;
     state.lastResearchTs = deps.nowTs;
 

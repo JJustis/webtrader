@@ -5,8 +5,17 @@ import { OrderView } from "../types";
 // Exact port of UiApp.cpp's Filled Orders table (Symbol/Side/Shares/
 // Fill Price/Filled At/P&L -- see UiApp.cpp around line 1553). Most
 // recent first, capped to the last 30, P&L only shown on the SELL
-// (closing) leg -- same as the desktop app.
-export function FilledOrdersTable({ orders }: { orders: OrderView[] }) {
+// (closing) leg -- same as the desktop app. Clicking the SELL leg
+// opens that trade's buy-to-sell timeline.
+export function FilledOrdersTable({
+  orders,
+  onSelectTrade,
+  onHoverTrade,
+}: {
+  orders: OrderView[];
+  onSelectTrade?: (sell: OrderView) => void;
+  onHoverTrade?: (sell: OrderView | null) => void;
+}) {
   const filled = orders
     .filter((o) => o.status === "FILLED")
     .slice()
@@ -17,6 +26,7 @@ export function FilledOrdersTable({ orders }: { orders: OrderView[] }) {
     <div className="card">
       <div className="card-head">
         <h3>Filled Orders</h3>
+        {onSelectTrade && <span className="hint">hover a SELL for its trade timeline · click to pin</span>}
       </div>
       <DataTable empty="Nothing has been bought or sold yet." columns={["Symbol", "Side", "Shares", "Fill Price", "Filled At", "P&L"]}>
         {filled.map((o) => (
@@ -29,6 +39,19 @@ export function FilledOrdersTable({ orders }: { orders: OrderView[] }) {
             <Cell color={o.side === "SELL" ? (o.pnl >= 0 ? theme.up : theme.down) : theme.fgDim}>
               {o.side === "SELL" ? `${o.pnl >= 0 ? "+" : ""}${o.pnl.toFixed(2)}` : "-"}
             </Cell>
+            {onSelectTrade && o.side === "SELL" && (
+              <Cell>
+                <button
+                  type="button"
+                  className="symbol-link"
+                  onClick={() => onSelectTrade(o)}
+                  onMouseEnter={() => onHoverTrade?.(o)}
+                  onMouseLeave={() => onHoverTrade?.(null)}
+                >
+                  timeline →
+                </button>
+              </Cell>
+            )}
           </Row>
         ))}
       </DataTable>

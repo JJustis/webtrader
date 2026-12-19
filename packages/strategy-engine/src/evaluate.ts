@@ -15,6 +15,7 @@ import { classifyFlatTrend, confirmedDowntrend, FLAT_TREND_MAX_HOLD_SEC } from "
 import { isPanicLoss, hasPositionCapacity, hasSufficientCash } from "./riskManagerPure.js";
 import { handleManualOverride } from "./manualOverride.js";
 import { ManualOverrideEntry } from "@cpptrader/shared";
+import { SwingAverageStats } from "./swingAverage.js";
 
 // Faithful port of AutoTraderBot::evaluate() from autotrader_bot.cpp.
 // Orchestrates the full per-symbol per-tick decision loop: swing-range
@@ -55,6 +56,10 @@ export interface EvaluateDeps {
   flatTrendBars: { o: number; h: number; l: number; c: number; t: number; v: number }[] | null; // already-fetched 5d/1d bars, or null if not available/refreshed yet
   weeklyTrend: "" | "up" | "down" | "flat";
   openPositionCount: number;
+  /** seconds left in the market-open warmup (0 = free to buy) */
+  buyWarmupRemainingSec: number;
+  /** spike-swing expectation from the previous day + last 25 minutes, or null while unmeasured */
+  spikeAvg: SwingAverageStats | null;
   log: (msg: string) => void;
 }
 
@@ -66,9 +71,17 @@ const MIN_HOLD_SEC = 300.0;
 // never held for a recovery. Checked before every other exit rule.
 export const STOP_LOSS_DOLLARS = 5.0;
 const MIN_HOLD_STARTUP_SEC = 600.0;
-// The buy target is anchored to the lowest price actually traded in this
-// window, independent of the (configurable, up to one-hour) swing window.
-const BUY_LOW_WINDOW_SEC = 300.0;
+// The buy target is anchored to the lowest price actually traded in the
+// previous 20 minutes -- a deep, real, reachable dip. Independent of the
+// (configurable, up to one-hour) swing window.
+const BUY_LOW_WINDOW_SEC = 1200.0;
+// The highball sell target is anchored to the highest price actually
+// traded in the previous 25 minutes.
+const SELL_HIGH_WINDOW_SEC = 1500.0;
+// At market open the account waits this long watching the tape before
+// its FIRST automatic buys -- 20 minutes of trends to learn from, so
+// the spike-swing average has real data to work with.
+export const MARKET_OPEN_WAIT_SEC = 1200.0;
 
 function effectiveCooldown(tuner: GeneticTuner, aggressiveness: number): number {
   return tuner.current().cooldown_sec * (1.0 - 0.8 * aggressiveness);
@@ -81,6 +94,14 @@ function effectiveMomentumGuard(tuner: GeneticTuner): number {
 }
 function minBuySentiment(aggressiveness: number): number {
   return aggressiveness < 0.6 ? 0 : -3;
+}
+
+// Sentiment that gates buys: the news-keyword score plus the
+// level-repeat bonus from the intraday timeline (levelBounce.ts) --
+// the more times the previous day's low/high repeated the same trend,
+// the more the stock leans tradeable.
+function effectiveSentiment(state: SymbolState): number {
+  return state.sentiment.score + (state.sentiment.bounce ?? 0) + (state.sentiment.trend ?? 0);
 }
 
 function round2(v: number): number {
@@ -155,18 +176,39 @@ export function evaluate(deps: EvaluateDeps): boolean {
 
   const weeklyDown = deps.weeklyTrend === "down";
   const minSentiment = minBuySentiment(settings.aggressiveness);
+  const sentiment = effectiveSentiment(state);
   const momentum = recentMomentumPct(state, nowTs);
   const momentumOk = momentum <= effectiveMomentumGuard(tuner);
+
+  // Market-open warmup: no new entries until the account has watched
+  // MARKET_OPEN_WAIT_SEC of the session's trends. Exits still work.
+  if (deps.buyWarmupRemainingSec > 0) {
+    log(
+      `no buy: market-open warmup -- ${Math.ceil(deps.buyWarmupRemainingSec / 60)}m left of watching the tape before trading`
+    );
+    return false;
+  }
+
+  // Spike-swing proportion: the stock only gets bought while its live
+  // swings match the expectation built from the previous day (weighted
+  // most) and the last 25 minutes -- a spike behaving out of character
+  // is not traded.
+  if (deps.spikeAvg && !deps.spikeAvg.inProportion) {
+    log(
+      `no buy: swings out of proportion -- last 25m avg ${deps.spikeAvg.recentAvgPct.toFixed(2)}% vs expected ${deps.spikeAvg.expectedPct.toFixed(2)}% (+/-10%)`
+    );
+    return false;
+  }
 
   if (
     !dataStale &&
     !weeklyDown &&
-    state.sentiment.score >= minSentiment &&
+    sentiment >= minSentiment &&
     hasPositionCapacity(deps.openPositionCount, effectiveMaxPositions(settings)) &&
     haveAvg &&
     momentumOk
   ) {
-    return buyLow(deps, buyTriggerPrice, swingAvg, state.sentiment.score, haveHigh ? swingLow : 0.0, swingHigh, haveHigh);
+    return buyLow(deps, buyTriggerPrice, swingAvg, sentiment, haveHigh ? swingLow : 0.0, swingHigh, haveHigh);
   }
 
   const reasons: string[] = [];
@@ -176,8 +218,8 @@ export function evaluate(deps: EvaluateDeps): boolean {
     // the day trend and the 5-minute tape for buying, so a stock that
     // is falling on the week is never bought at a low and left stuck
     // falling, no matter how green its short-term chart looks.
-    reasons.push(`20-week trend is down (nullifies day/5m uptrends, sentiment weighted as ${Math.min(state.sentiment.score, -10).toFixed(1)})`);
-  } else if (state.sentiment.score < minSentiment) reasons.push(`sentiment ${state.sentiment.score}`);
+    reasons.push(`20-week trend is down (nullifies day/5m uptrends, sentiment weighted as ${Math.min(sentiment, -10).toFixed(1)})`);
+  } else if (sentiment < minSentiment) reasons.push(`sentiment ${sentiment}`);
   if (!hasPositionCapacity(deps.openPositionCount, effectiveMaxPositions(settings))) reasons.push("max positions reached");
   if (!haveAvg) reasons.push("not enough swing history");
   if (!momentumOk) reasons.push(`already climbing (${momentum >= 0 ? "+" : ""}${momentum.toFixed(2)}% last 20s)`);
@@ -409,7 +451,9 @@ function sellHigh(deps: EvaluateDeps, pos: { shares: number; avg_price: number }
   let target = swingHighIn;
   const tradeAge = state.openTradeTs !== null ? nowTs - state.openTradeTs : 0;
   if (tradeAge >= settings.min_loss_exit_age_sec) {
-    const r = recentRange120s(state, nowTs);
+    // After the 300s mark the target becomes the highest price actually
+    // traded in the previous 25 minutes.
+    const r = recentRangeWindow(state, nowTs, SELL_HIGH_WINDOW_SEC);
     if (r) target = r.high;
   }
   target = round2(target);
@@ -425,7 +469,7 @@ function sellHigh(deps: EvaluateDeps, pos: { shares: number; avg_price: number }
   try {
     broker.submitLimit(symbol, "SELL", pos.shares, target, "autobot (highball)", nowTs);
     state.lastTradeTs = nowTs;
-    log(`SELL ${pos.shares} ${symbol} limit @ $${target.toFixed(2)} -- highball (swing high $${swingHighIn.toFixed(2)})`);
+    log(`SELL ${pos.shares} ${symbol} limit @ $${target.toFixed(2)} -- highball (25-min high $${target.toFixed(2)}, swing high $${swingHighIn.toFixed(2)})`);
     return true;
   } catch (e) {
     log(`SELL failed ${symbol}: ${(e as Error).message}`);

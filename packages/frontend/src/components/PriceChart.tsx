@@ -84,6 +84,11 @@ export function PriceChart({
   const gridLines = [0, 0.25, 0.5, 0.75, 1].map((f) => ({ price: lo + (hi - lo) * f, yy: y(lo + (hi - lo) * f) }));
 
   const changeColor = points.length > 1 ? (points[points.length - 1].price >= points[0].price ? theme.up : theme.down) : theme.fg;
+  // Market open = LIVE scheme: the tape renders in amber with a
+  // pulsing last-price dot, visually distinct from the closed-market
+  // green/red change coloring.
+  const live = !closed;
+  const lineColor = live ? theme.warn : changeColor;
 
   return (
     <div>
@@ -109,7 +114,7 @@ export function PriceChart({
             </g>
           );
         })}
-        <path d={path} fill="none" stroke={changeColor} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
+        <path d={path} fill="none" stroke={lineColor} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
         {fills.map((o) => (
           <g key={`fill-${o.id}`}>
             <circle cx={x(o.filledTs)} cy={y(o.filledPrice)} r={4.5} fill={o.side === "BUY" ? sellColor : buyColor} stroke={theme.bgAlt} strokeWidth={1.5} />
@@ -117,11 +122,18 @@ export function PriceChart({
         ))}
         {points.length > 0 && (
           <>
-            <circle cx={x(points[points.length - 1].ts)} cy={y(points[points.length - 1].price)} r={4} fill={theme.accent} />
+            {live ? (
+              <circle cx={x(points[points.length - 1].ts)} cy={y(points[points.length - 1].price)} r={4} fill={theme.warn}>
+                <animate attributeName="r" values="4;7;4" dur="1.6s" repeatCount="indefinite" />
+                <animate attributeName="opacity" values="1;0.35;1" dur="1.6s" repeatCount="indefinite" />
+              </circle>
+            ) : (
+              <circle cx={x(points[points.length - 1].ts)} cy={y(points[points.length - 1].price)} r={4} fill={theme.accent} />
+            )}
             <text x={PAD.left} y={H - 6} fill={theme.fgDim} fontSize={11} fontFamily="ui-monospace, Consolas, monospace">
               {clock(firstTs)}
             </text>
-            <text x={W - PAD.right} y={H - 6} fill={theme.fgDim} fontSize={11} textAnchor="end" fontFamily="ui-monospace, Consolas, monospace">
+            <text x={W - PAD.right} y={H - 6} fill={theme.fgDim} fontSize={11} fontFamily="ui-monospace, Consolas, monospace" textAnchor="end">
               {clock(lastTs)}
             </text>
           </>
@@ -129,6 +141,12 @@ export function PriceChart({
       </svg>
       <div className="chart-axis">
         <span>
+          {live ? (
+            <span style={{ color: theme.warn }}>● LIVE · market open</span>
+          ) : (
+            <span style={{ color: theme.fgDim }}>market closed</span>
+          )}
+          {" · "}
           {points.length} quotes · 5-minute swing window
         </span>
         <span>
@@ -148,10 +166,13 @@ export function HistoryChart({
   bars,
   label,
   orders = [],
+  simLegs,
 }: {
   bars: Array<{ t: number; c: number }>;
   label: string;
   orders?: OrderView[];
+  /** training data: the ideal buy/sell pairs from the swing backtest */
+  simLegs?: Array<{ buyTs: number; buyPrice: number; sellTs: number; sellPrice: number; profit: number }>;
 }) {
   const points = bars.filter((b) => b.c > 0 && b.t > 0);
   if (points.length === 0) return <div className="chart-empty">No price history available.</div>;
@@ -163,6 +184,8 @@ export function HistoryChart({
   const fills = orders.filter(
     (o) => o.status === "FILLED" && o.filledTs > 0 && o.filledPrice > 0 && o.filledTs >= minTs && o.filledTs <= maxTs
   );
+  // Training markers inside the loaded window, same clipping.
+  const legs = (simLegs ?? []).filter((l) => l.buyTs >= minTs && l.sellTs <= maxTs && l.buyPrice > 0 && l.sellPrice > 0);
   let lo = Math.min(...points.map((p) => p.c));
   let hi = Math.max(...points.map((p) => p.c));
   const pad = (hi - lo) * 0.08 || 0.5;
@@ -195,6 +218,35 @@ export function HistoryChart({
           {money(hi)}
         </text>
         <path d={path} fill="none" stroke={up ? theme.up : theme.down} strokeWidth={2} strokeLinejoin="round" />
+        {legs.map((l, i) => (
+          <g key={`sim-${i}`}>
+            {/* diamond = where a trade WOULD have been (training data) */}
+            <rect
+              x={x(l.buyTs) - 4.5}
+              y={y(l.buyPrice) - 4.5}
+              width={9}
+              height={9}
+              transform={`rotate(45 ${x(l.buyTs)} ${y(l.buyPrice)})`}
+              fill="none"
+              stroke={theme.accent}
+              strokeWidth={2}
+            >
+              <title>{`SIMULATION BUY @ ${money(l.buyPrice)} · ${new Date(l.buyTs * 1000).toLocaleString()}`}</title>
+            </rect>
+            <rect
+              x={x(l.sellTs) - 4.5}
+              y={y(l.sellPrice) - 4.5}
+              width={9}
+              height={9}
+              transform={`rotate(45 ${x(l.sellTs)} ${y(l.sellPrice)})`}
+              fill={theme.accent}
+              stroke={theme.bgAlt}
+              strokeWidth={1.5}
+            >
+              <title>{`SIMULATION SELL @ ${money(l.sellPrice)} · +${money(l.profit)}/share · ${new Date(l.sellTs * 1000).toLocaleString()}`}</title>
+            </rect>
+          </g>
+        ))}
         {fills.map((o) => (
           <circle
             key={`fill-${o.id}`}
@@ -215,14 +267,20 @@ export function HistoryChart({
           {fmtTick(maxTs)}
         </text>
       </svg>
-      {fills.length > 0 && (
+      {(fills.length > 0 || legs.length > 0) && (
         <div className="chart-axis">
           <span>
-            {fills.length} {fills.length === 1 ? "fill" : "fills"} in view · hover a dot for details
+            {fills.length} {fills.length === 1 ? "fill" : "fills"} in view{legs.length > 0 ? ` · ${legs.length} simulated swing${legs.length === 1 ? "" : "s"}` : ""} · hover a dot for details
           </span>
           <span>
             <span style={{ color: sellColor }}>●</span> buy fill &nbsp;
-            <span style={{ color: buyColor }}>●</span> sell fill
+            <span style={{ color: buyColor }}>●</span> sell fill &nbsp;
+            {legs.length > 0 && (
+              <>
+                <span style={{ color: theme.accent }}>◇</span> training buy &nbsp;
+                <span style={{ color: theme.accent }}>◆</span> training sell
+              </>
+            )}
           </span>
         </div>
       )}

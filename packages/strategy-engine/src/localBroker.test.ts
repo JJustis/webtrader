@@ -61,6 +61,76 @@ describe("LocalBroker (port of PaperTrader3Broker.cpp)", () => {
     expect(pos.avg_price).toBe(0);
   });
 
+  it("a market SELL fills below cost -- panic, sell-now and the hard stop are never blocked", () => {
+    const b = new LocalBroker(10000);
+    let t = 1000;
+    b.submitLimit("AAPL", "BUY", 10, 100, "", t);
+    t += PLACEMENT_LATENCY_SEC + 0.01;
+    b.process("AAPL", 100, t);
+
+    t += 1;
+    b.submitMarket("AAPL", "SELL", 10, "sell now", t);
+    t += PLACEMENT_LATENCY_SEC + 0.01;
+    b.process("AAPL", 95, t); // red market sell must execute at the live price
+
+    expect(b.position("AAPL").shares).toBe(0);
+    expect(b.account.realized_pnl).toBeCloseTo(-50, 6); // (95-100)*10
+  });
+
+  it("a manual SELL fills below cost at the live market price", () => {
+    const b = new LocalBroker(10000);
+    let t = 1000;
+    b.submitLimit("AAPL", "BUY", 10, 100, "", t);
+    t += PLACEMENT_LATENCY_SEC + 0.01;
+    b.process("AAPL", 100, t);
+
+    t += 1;
+    b.submitLimit("AAPL", "SELL", 10, 90, "manual (sell limit)", t, false, true);
+    t += PLACEMENT_LATENCY_SEC + 0.01;
+    b.process("AAPL", 95, t); // limit 90 is fillable at 95; below cost must still fill
+
+    expect(b.position("AAPL").shares).toBe(0);
+    expect(b.account.realized_pnl).toBeCloseTo(-50, 6); // filled at the live price 95
+  });
+
+  it("a manual-override SELL target fills below cost when its price is reached", () => {
+    const b = new LocalBroker(10000);
+    let t = 1000;
+    b.submitLimit("AAPL", "BUY", 10, 100, "", t);
+    t += PLACEMENT_LATENCY_SEC + 0.01;
+    b.process("AAPL", 100, t);
+
+    t += 1;
+    b.submitLimit("AAPL", "SELL", 10, 95, "autobot (manual override)", t);
+    t += PLACEMENT_LATENCY_SEC + 0.01;
+    b.process("AAPL", 95, t);
+
+    expect(b.position("AAPL").shares).toBe(0);
+    expect(b.account.realized_pnl).toBeCloseTo(-50, 6);
+  });
+
+  it("a manual BUY bypasses the automatic buy gate and debounce", () => {
+    const b = new LocalBroker(10000);
+    b.buyGate = () => "blocked by the automatic strategy";
+    const t = 1000;
+    expect(() => b.submitLimit("AAPL", "BUY", 10, 100, "autobot (lowball)", t)).toThrow(/Refusing BUY/);
+    expect(() => b.submitLimit("AAPL", "BUY", 10, 100, "manual (buy limit)", t, false, true)).not.toThrow();
+    // A second manual buy doesn't wait out the automatic debounce either.
+    expect(() => b.submitLimit("AAPL", "BUY", 5, 100, "autobot (manual override)", t + 1, false, true)).not.toThrow();
+  });
+
+  it("ignores a non-finite (NaN) price instead of poisoning positions or cash", () => {
+    const b = new LocalBroker(10000);
+    let t = 1000;
+    b.submitLimit("AAPL", "BUY", 10, 100, "", t);
+    t += PLACEMENT_LATENCY_SEC + 0.01;
+    b.process("AAPL", Number.NaN, t);
+
+    expect(b.position("AAPL").shares).toBe(0);
+    expect(b.account.cash).toBe(10000);
+    expect(Number.isFinite(b.account.cash)).toBe(true);
+  });
+
   it("a SELL below cost never fills; it fills only once the price is green", () => {
     const b = new LocalBroker(10000);
     let t = 1000;

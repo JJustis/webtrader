@@ -85,8 +85,19 @@ export interface AccountSnapshot {
   symbols?: Record<string, SymbolView>;
   closedMarkets: string[];
   killSwitch: boolean;
+  training?: boolean;
   mirrorWarning: string | null;
   overrides: Record<string, { buy_price?: number; sell_price?: number; dollars: number }>;
   equityHistory: Array<{ ts: number; equity: number; realizedPnl: number }>;
   logs: string[];
+}
+
+// One ideal swing from the training backtest (Simulation Lab): the
+// buy at the spike-down trough and the sell at the spike-up peak.
+export interface SimLegView {
+  buyTs: number;
+  buyPrice: number;
+  sellTs: number;
+  sellPrice: number;
+  profit: number;
 }

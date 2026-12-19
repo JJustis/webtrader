@@ -72,6 +72,29 @@ async function handleMessage(msg: WorkerInboundMessage): Promise<void> {
     case "resetTuner":
       engine?.resetTuner();
       break;
+    case "setTraining":
+      engine?.setTraining(msg.enabled);
+      break;
+    case "backtest": {
+      if (!engine) return;
+      const engineRef = engine;
+      void (async () => {
+        try {
+          const data = await engineRef.runBacktest(msg.symbol, msg.kind);
+          send({ type: "backtest", requestId: msg.requestId, symbol: msg.symbol, kind: msg.kind, ok: true, ...data });
+        } catch (e) {
+          send({
+            type: "backtest",
+            requestId: msg.requestId,
+            symbol: msg.symbol,
+            kind: msg.kind,
+            ok: false,
+            error: (e as Error).message,
+          });
+        }
+      })();
+      break;
+    }
     case "marketDetail": {
       if (!engine) return;
       // Run the (possibly slow) Yahoo fetch off the message queue so a
@@ -188,6 +211,7 @@ function sendSnapshot(): void {
     alpacaLiveQuotes,
     closedMarkets: engine.listClosedMarkets(),
     killSwitch: engine.risk.killSwitchActive(),
+    training: engine.isTraining(),
     mirrorWarning: engine.mirrorWarning,
     overrides: engine.listOverrides(),
   });

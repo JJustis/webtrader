@@ -14,11 +14,14 @@ export function PositionsTable({
   lastPrices,
   orders = [],
   onSelectSymbol,
+  onHoverSymbol,
 }: {
   positions: Record<string, PositionView>;
   lastPrices: Record<string, number>;
   orders?: OrderView[];
   onSelectSymbol?: (symbol: string) => void;
+  /** hovering a ticker opens the Simulation Lab preview */
+  onHoverSymbol?: (symbol: string | null) => void;
 }) {
   const rows = Object.entries(positions).filter(([, pos]) => pos.shares !== 0);
   const sellTarget = (symbol: string): number | undefined => {
@@ -44,7 +47,13 @@ export function PositionsTable({
             <Row key={symbol}>
               <Cell color={isShort ? theme.down : theme.fg}>
                 {onSelectSymbol ? (
-                  <button type="button" className="symbol-link" onClick={() => onSelectSymbol(symbol)}>
+                  <button
+                    type="button"
+                    className="symbol-link"
+                    onClick={() => onSelectSymbol(symbol)}
+                    onMouseEnter={() => onHoverSymbol?.(symbol)}
+                    onMouseLeave={() => onHoverSymbol?.(null)}
+                  >
                     {symbol}
                   </button>
                 ) : (

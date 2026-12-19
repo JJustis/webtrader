@@ -2,7 +2,7 @@ import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import { Bar, ManualOverrideEntry, NewsItem, OrderSide, StrategySettings } from "@cpptrader/shared";
 import { EngineState, StrategyVariant } from "./accountEngine.js";
-import { MarketDetailKind, WorkerInboundMessage, WorkerOutboundMessage, SnapshotMessage } from "./protocol.js";
+import { MarketDetailKind, WorkerInboundMessage, WorkerOutboundMessage, SnapshotMessage, BacktestResultMessage } from "./protocol.js";
 
 export interface MarketDetailData {
   bars?: Bar[];
@@ -11,6 +11,12 @@ export interface MarketDetailData {
 
 interface PendingDetail {
   resolve: (data: MarketDetailData) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface PendingBacktest {
+  resolve: (data: BacktestResultMessage) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
 }
@@ -73,6 +79,8 @@ export class Scheduler {
   private workerScriptPath: string;
   private ticker: NodeJS.Timeout | null = null;
   private pendingDetails = new Map<string, PendingDetail>();
+  private pendingBacktests = new Map<string, PendingBacktest>();
+  private backtestCache = new Map<string, { ts: number; data: BacktestResultMessage }>();
   private detailCache = new Map<string, { ts: number; data: MarketDetailData }>();
   private static readonly MAX_LOG_LINES = 200;
   private static readonly DETAIL_TIMEOUT_MS = 25000;
@@ -216,6 +224,15 @@ export class Scheduler {
         else pending.resolve({ bars: msg.bars, news: msg.news });
         break;
       }
+      case "backtest": {
+        const bt = this.pendingBacktests.get(msg.requestId);
+        if (!bt) break;
+        this.pendingBacktests.delete(msg.requestId);
+        clearTimeout(bt.timer);
+        if (!msg.ok) bt.reject(new Error(msg.error ?? "backtest failed"));
+        else bt.resolve(msg);
+        break;
+      }
     }
   }
 
@@ -274,8 +291,46 @@ export class Scheduler {
     this.workers.get(accountId)?.worker.postMessage({ type: "deposit", amount } satisfies WorkerInboundMessage);
   }
 
+  // Swing backtest for the Simulation Lab (hover preview): asks the
+  // account's worker to replay the previous trends; cached 5 minutes
+  // on the main thread.
+  requestBacktest(accountId: string, symbol: string, kind: "1w" | "20w" | "24h"): Promise<BacktestResultMessage> {
+    const cacheKey = `${accountId}:${symbol}:${kind}:backtest`;
+    const cached = this.backtestCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 300_000) {
+      return Promise.resolve(cached.data);
+    }
+    const managed = this.workers.get(accountId);
+    if (!managed || !managed.ready) {
+      return Promise.reject(new Error(`Account ${accountId} is not running`));
+    }
+    const requestId = `${accountId}:${symbol}:${kind}:bt:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+    return new Promise<BacktestResultMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingBacktests.delete(requestId);
+        reject(new Error("backtest request timed out"));
+      }, Scheduler.DETAIL_TIMEOUT_MS);
+      this.pendingBacktests.set(requestId, {
+        resolve: (data) => {
+          this.backtestCache.set(cacheKey, { ts: Date.now(), data });
+          resolve(data);
+        },
+        reject,
+        timer,
+      });
+      managed.worker.postMessage({ type: "backtest", requestId, symbol, kind } satisfies WorkerInboundMessage);
+    });
+  }
+
   resetTuner(accountId: string): void {
     this.workers.get(accountId)?.worker.postMessage({ type: "resetTuner" } satisfies WorkerInboundMessage);
+  }
+
+  // GA training mode toggle (Start training button).
+  setTraining(accountId: string, enabled: boolean): void {
+    const managed = this.workers.get(accountId);
+    if (!managed || !managed.ready) throw new Error(`Account ${accountId} is not running`);
+    managed.worker.postMessage({ type: "setTraining", enabled } satisfies WorkerInboundMessage);
   }
 
   // Lazily asks the account's own worker for history/news (the worker

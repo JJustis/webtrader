@@ -27,6 +27,16 @@ export interface SentimentCacheEntry {
   score: number;
   headline: string;
   seenHeadlines: Set<string>;
+  /** Bonus from repeated level trends in the intraday timeline
+   *  (levelBounce.ts) -- 0 until a previous-day low/high repeated its
+   *  trend at least twice. Added to score wherever sentiment gates buys. */
+  bounce?: number;
+  /** Trend/swing-grading component (swingAverage.ts trendSentimentScore):
+   *  24h trend (flat/up positive, down weighted harder negative), the
+   *  width of the stock's swings (wider = higher grade), and the 20-week
+   *  trend (down = strongly negative). Keeps buyability with the
+   *  high-earning stocks. */
+  trend?: number;
 }
 
 export interface SymbolState {
@@ -54,7 +64,7 @@ export function newSymbolState(): SymbolState {
     lastRecordedSourceTs: 0,
     lastTradeTs: 0,
     lastResearchTs: 0,
-    sentiment: { score: 0, headline: "", seenHeadlines: new Set() },
+    sentiment: { score: 0, headline: "", seenHeadlines: new Set(), bounce: 0 },
     swingSnapshot: { hasRange: false, hasAvg: false, low: 0, high: 0, avg: 0, computedTs: 0 },
     flatTrend: { computed: false, isFlat: false, recurringHigh: 0, computedTs: 0 },
     weeklyTrend: "",

@@ -3,6 +3,7 @@ import { validateSettingsPatch } from "@cpptrader/shared";
 import { AlpacaAdapter } from "@cpptrader/broker-adapter";
 import { AccountRecord, AccountRepository } from "../db/accountRepository.js";
 import { CredentialRepository } from "../db/credentialRepository.js";
+import { UserRepository } from "../db/userRepository.js";
 import { requireAuth, AuthedRequest } from "../middleware/requireAuth.js";
 import { asyncRoute } from "../middleware/errors.js";
 import type { EngineState, Scheduler } from "@cpptrader/worker-pool";
@@ -28,10 +29,11 @@ export function createAccountRoutes(
   scheduler: Scheduler,
   jwtSecret: string,
   allowLiveTrading: boolean,
-  fetchLiveAccount: LiveAccountFetcher = defaultFetchLiveAccount
+  fetchLiveAccount: LiveAccountFetcher = defaultFetchLiveAccount,
+  users?: UserRepository
 ): { router: Router; flushWrites: () => Promise<void> } {
   const router = Router();
-  router.use(requireAuth(jwtSecret));
+  router.use(requireAuth(jwtSecret, users ? (id) => users.findById(id).then((u) => u !== null) : undefined));
 
   // State writes for one account run one after another, newest last.
   const writes = new Map<string, Promise<void>>();
@@ -340,6 +342,34 @@ export function createAccountRoutes(
     })
   );
 
+  // Swing-backtest simulation for the Simulation Lab: the ideal buy/
+  // sell points of the previous trends and the maximum profit the
+  // window could have produced.
+  router.get(
+    "/:id/backtest/:symbol",
+    owned(async (account, req, res) => {
+      const symbol = req.params.symbol.toUpperCase();
+      const kind = req.query.kind === "20w" ? "20w" : req.query.kind === "24h" ? "24h" : "1w";
+      if (!SYMBOL_PATTERN.test(symbol)) return res.status(400).json({ error: "invalid symbol" });
+      if (!scheduler.isRunning(account.id)) return res.status(409).json({ error: "start the account first" });
+      try {
+        const data = await scheduler.requestBacktest(account.id, symbol, kind);
+        if (!data.ok) return res.status(502).json({ error: data.error ?? "backtest failed" });
+        res.json({
+          symbol,
+          kind,
+          maxProfit: data.maxProfit ?? 0,
+          maxProfitPct: data.maxProfitPct ?? 0,
+          legs: data.legs ?? [],
+          bars: data.bars ?? [],
+          swingAvg: data.swingAvg ?? null,
+        });
+      } catch (e) {
+        res.status(502).json({ error: (e as Error).message });
+      }
+    })
+  );
+
   // Manual limit order from a stock tab.
   router.post(
     "/:id/order",
@@ -378,6 +408,23 @@ export function createAccountRoutes(
     owned(async (account, _req, res) => {
       if (!scheduler.isRunning(account.id)) return res.status(409).json({ error: "start the account first" });
       scheduler.resetTuner(account.id);
+      res.status(204).send();
+    })
+  );
+
+  // GA training mode toggle (Start training): the autotrader replays
+  // the previous trading days' full data as spike-down buys and
+  // spike-up sells and evolves its GA on every replayed day.
+  router.post(
+    "/:id/training",
+    owned(async (account, req, res) => {
+      if (!scheduler.isRunning(account.id)) return res.status(409).json({ error: "start the account first" });
+      const enabled = req.body?.enabled === true;
+      try {
+        scheduler.setTraining(account.id, enabled);
+      } catch (e) {
+        return res.status(502).json({ error: (e as Error).message });
+      }
       res.status(204).send();
     })
   );

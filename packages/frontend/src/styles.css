@@ -384,3 +384,24 @@ table.data td.empty { color: var(--dim); text-align: center; padding: 18px; }
 .diag-strip .hint { color: var(--dim); }
 .chart-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .diag-sell { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; align-items: center; }
+
+/* Hover popup for a trade's buy-to-sell timeline */
+.trade-modal {
+  position: fixed;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(940px, 94vw);
+  max-height: calc(100vh - 90px);
+  overflow: auto;
+  z-index: 60;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+  animation: trade-modal-in 120ms ease-out;
+}
+@keyframes trade-modal-in {
+  from { opacity: 0; transform: translateX(-50%) translateY(-6px); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+
+/* Simulation Lab hover preview shares the trade-modal positioning */
+.trade-modal .diag-sell input { width: 90px; }

@@ -117,6 +117,14 @@ export interface ResetTunerMessage {
   type: "resetTuner";
 }
 
+// GA training mode toggle (the Start training button): replays the
+// previous trading days' full data as spike buy/sell trades to
+// evolve the GA.
+export interface SetTrainingMessage {
+  type: "setTraining";
+  enabled: boolean;
+}
+
 // Lazy market data for the stock tab's Price History / News sections.
 export interface MarketDetailMessage {
   type: "marketDetail";
@@ -127,6 +135,45 @@ export interface MarketDetailMessage {
 
 export interface ShutdownMessage {
   type: "shutdown";
+}
+
+// Swing-backtest simulation for one symbol (the dashboard's Simulation
+// Lab / hover preview): replays the previous trend and reports the
+// ideal buy/sell points plus the maximum profit the window could have
+// produced.
+export interface BacktestMessage {
+  type: "backtest";
+  requestId: string;
+  symbol: string;
+  kind: "1w" | "20w" | "24h";
+}
+
+export interface BacktestLeg {
+  buyTs: number;
+  buyPrice: number;
+  sellTs: number;
+  sellPrice: number;
+  profit: number;
+}
+
+export interface BacktestResultMessage {
+  type: "backtest";
+  requestId: string;
+  symbol: string;
+  kind: "1w" | "20w" | "24h";
+  ok: boolean;
+  error?: string;
+  maxProfit?: number;
+  maxProfitPct?: number;
+  legs?: BacktestLeg[];
+  bars?: Bar[];
+  swingAvg?: {
+    prevDayAvgPct: number;
+    recentAvgPct: number;
+    expectedPct: number;
+    inProportion: boolean;
+    prevDaySwings: number;
+  } | null;
 }
 
 export type WorkerInboundMessage =
@@ -141,7 +188,9 @@ export type WorkerInboundMessage =
   | PanicCloseMessage
   | DepositMessage
   | ResetTunerMessage
+  | SetTrainingMessage
   | MarketDetailMessage
+  | BacktestMessage
   | ShutdownMessage;
 
 // Worker -> Scheduler.
@@ -157,6 +206,8 @@ export interface LogMessage {
 
 export interface SnapshotMessage {
   type: "snapshot";
+  // GA training mode active (Start training toggle).
+  training: boolean;
   // Serializable snapshot of this account's current state, for the
   // API server to persist/serve to the frontend. Sent after each tick
   // batch completes, not after every single symbol (keeps message
@@ -235,5 +286,6 @@ export type WorkerOutboundMessage =
   | ErrorMessage
   | EquitySampleMessage
   | MarketDetailResultMessage
+  | BacktestResultMessage
   | StateMessage
   | StoppedMessage;

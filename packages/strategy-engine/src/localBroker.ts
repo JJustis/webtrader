@@ -67,7 +67,8 @@ export class LocalBroker {
     limitPrice: number,
     note: string,
     nowTs: number,
-    allowShort = false
+    allowShort = false,
+    manual = false
   ): Order {
     if (sharesIn <= 0) throw new Error("Shares must be greater than zero.");
     if (limitPrice <= 0) throw new Error("Limit price must be greater than zero.");
@@ -92,11 +93,17 @@ export class LocalBroker {
     }
 
     if (side === "BUY") {
-      const last = this.lastBuyTs.get(symbol);
-      if (last !== undefined && nowTs - last < BUY_DEBOUNCE_SEC) {
-        throw new Error(
-          `Refusing BUY ${symbol}: another buy for this symbol was just placed, waiting for the local position mirror to catch up with its fill`
-        );
+      // A price the user typed by hand outranks the automatic strategy's
+      // gates (position-size/duplicate/rate limits, kill switch, stale
+      // Alpaca mirror): the only thing that can still stop it is not
+      // having the cash to pay for it.
+      if (!manual) {
+        const last = this.lastBuyTs.get(symbol);
+        if (last !== undefined && nowTs - last < BUY_DEBOUNCE_SEC) {
+          throw new Error(
+            `Refusing BUY ${symbol}: another buy for this symbol was just placed, waiting for the local position mirror to catch up with its fill`
+          );
+        }
       }
       const estimated = shares * limitPrice;
       let committed = 0;
@@ -108,8 +115,10 @@ export class LocalBroker {
           `Insufficient cash. Need $${estimated.toFixed(2)} (plus $${committed.toFixed(2)} reserved), have $${this.account.cash.toFixed(2)}.`
         );
       }
-      const refusal = this.buyGate?.(symbol, shares, limitPrice);
-      if (refusal) throw new Error(`Refusing BUY ${symbol}: ${refusal}`);
+      if (!manual) {
+        const refusal = this.buyGate?.(symbol, shares, limitPrice);
+        if (refusal) throw new Error(`Refusing BUY ${symbol}: ${refusal}`);
+      }
       this.lastBuyTs.set(symbol, nowTs);
     }
 
@@ -211,7 +220,11 @@ export class LocalBroker {
       }
     }
 
-    if (price <= 0.0) return changed;
+    // NaN-safe zero check: a NaN price would slip past `<= 0` and
+    // poison avg_price/cash through the fill math (NaN comparisons are
+    // always false), which is how the equity graph once sampled NaN
+    // for ten minutes straight.
+    if (!(price > 0.0)) return changed;
 
     for (const order of a.orders) {
       if (order.status !== "OPEN" || order.symbol !== symbol) continue;
@@ -240,10 +253,16 @@ export class LocalBroker {
         a.total_bought += cost;
         order.pnl = 0.0;
       } else {
-        // Green-sell rule: a SELL may only complete above cost. A market
-        // order that arrives while underwater stays open (and fills the
-        // moment price recovers); a limit below cost simply never fills.
-        if (pos.avg_price > 0 && fillPrice <= pos.avg_price) continue;
+        // Green-sell rule for the STRATEGY's own limit sells only: a
+        // red limit the strategy rested never fills (it waits for a
+        // recovery). Anything the user or a protective rule commanded
+        // directly overrides the auto rule: a market order (panic,
+        // hard stop, sell-now) fills at the live price, and a manual
+        // or manual-override limit fills at the user's price -- red or
+        // green.
+        const userCommanded =
+          isMarket || order.note.startsWith("manual ") || order.note.startsWith("autobot (manual override)");
+        if (!userCommanded && pos.avg_price > 0 && fillPrice <= pos.avg_price) continue;
         const proceeds = fillPrice * order.shares;
         const pnl = (fillPrice - pos.avg_price) * order.shares;
         a.cash += proceeds;

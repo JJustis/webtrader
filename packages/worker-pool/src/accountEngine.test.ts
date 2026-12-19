@@ -71,14 +71,21 @@ describe("AccountEngine end to end", () => {
     expect(engine.account.positions.ABC.shares).toBe(before);
   });
 
-  it("holds a falling position instead of selling at a loss", async () => {
+  it("sells a falling position at market once the -$5 hard stop is hit", async () => {
     const { engine, tick } = setup();
     engine.openSymbol("ABC");
     await buyIn(tick);
-    for (const p of [92, 90, 88, 86]) await tick(p);
     expect(engine.account.positions.ABC.shares).toBeGreaterThan(0);
-    expect(engine.account.realized_pnl).toBe(0);
-    expect(engine.exportState().trades.ABC.openTradeTs).not.toBeNull();
+    for (const p of [92, 90, 88, 86, 86, 86]) await tick(p);
+    // The stop places a market sell and it actually fills -- it never
+    // gets stuck as an unfilled MKT order below cost. (The strategy may
+    // then legitimately re-buy at the new low -- that is the lowball
+    // doing its job, not the stop failing.)
+    const stopSell = engine.account.orders.find((o) => o.side === "SELL" && o.note.startsWith("autobot (hard stop loss"));
+    expect(stopSell).toBeDefined();
+    expect(stopSell!.status).toBe("FILLED");
+    expect(stopSell!.limit_price).toBe(0); // MKT marker
+    expect(engine.account.realized_pnl).toBeLessThan(0);
   });
   it("places and fills nothing while the market is closed", async () => {
     const { engine, feed, tick } = setup();
@@ -315,11 +322,40 @@ describe("AccountEngine user controls", () => {
     for (const p of [100, 100]) await tick(p, 12);
     expect(engine.account.positions.ABC.shares).toBeGreaterThan(0);
     engine.sellNow("ABC", feed.now);
-    await tick(100); // at cost -- not green yet, so the sell waits
-    expect(engine.account.positions.ABC.shares).toBeGreaterThan(0);
-    await tick(101); // green -- now it completes
+    await tick(100); // a direct market sell fills at the live price, even at/below cost
     expect(engine.account.positions.ABC.shares).toBe(0);
     expect(engine.listOverrides()).toEqual({});
+  });
+
+  it("a manual sell price below cost fills at market value when reached", async () => {
+    const { engine, tick } = setup();
+    engine.openSymbol("ABC");
+    await buyIn(tick);
+    const avg = engine.account.positions.ABC.avg_price;
+    expect(engine.account.positions.ABC.shares).toBeGreaterThan(0);
+    const target = Math.round((avg - 2) * 100) / 100; // deliberately red vs cost
+    engine.setOverride("ABC", { sell_price: target, dollars: 0 });
+    await tick(target + 1, 12); // places the SELL at the user's price
+    await tick(target + 1, 12); // reaches it -> fills at the market price, below cost
+    expect(engine.account.positions.ABC.shares).toBe(0);
+    expect(engine.account.realized_pnl).toBeLessThan(0);
+  });
+
+  it("panic sells every position at market even below cost and clears user prices", async () => {
+    const { engine, feed, tick } = setup();
+    engine.openSymbol("ABC");
+    await buyIn(tick);
+    engine.setOverride("ABC", { buy_price: 80, sell_price: 200, dollars: 1000 });
+    expect(engine.account.positions.ABC.shares).toBeGreaterThan(0);
+    engine.panicClose(feed.now);
+    await tick(50, 12); // far below cost -- the market sell must still execute
+    expect(engine.account.positions.ABC.shares).toBe(0);
+    expect(engine.account.realized_pnl).toBeLessThan(0);
+    expect(engine.listOverrides()).toEqual({});
+    expect(
+      engine.account.orders.filter((o) => o.status === "OPEN" || o.status === "SUBMITTING")
+    ).toEqual([]);
+    expect(engine.symbolViews(feed.now).ABC?.tradingEnabled).toBe(false);
   });
 
   it("keeps the user's prices across a restart", () => {

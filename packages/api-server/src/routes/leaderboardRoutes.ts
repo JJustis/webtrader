@@ -1,5 +1,6 @@
 import { Router, Response } from "express";
 import { AccountRepository } from "../db/accountRepository.js";
+import { UserRepository } from "../db/userRepository.js";
 import { requireAuth, AuthedRequest } from "../middleware/requireAuth.js";
 import { asyncRoute } from "../middleware/errors.js";
 import type { Scheduler } from "@cpptrader/worker-pool";
@@ -44,10 +45,11 @@ function computeEquity(
 export function createLeaderboardRoutes(
   accounts: AccountRepository,
   scheduler: Scheduler,
-  jwtSecret: string
+  jwtSecret: string,
+  users?: UserRepository
 ): Router {
   const router = Router();
-  router.use(requireAuth(jwtSecret));
+  router.use(requireAuth(jwtSecret, users ? (id) => users.findById(id).then((u) => u !== null) : undefined));
 
   router.get(
     "/",

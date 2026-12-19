@@ -69,14 +69,15 @@ export function createApp(pool: pg.Pool, config: AppConfig): Express {
     scheduler,
     config.jwtSecret,
     config.allowLiveTrading === true,
-    config.fetchLiveAccount
+    config.fetchLiveAccount,
+    users
   );
   scheduler.startTicking(config.tickIntervalMs ?? 3000);
 
   app.use("/api/auth", createAuthRoutes(users, config.jwtSecret));
-  app.use("/api/credentials", createCredentialRoutes(credentials, config.jwtSecret));
+  app.use("/api/credentials", createCredentialRoutes(credentials, config.jwtSecret, users));
   app.use("/api/accounts", accountRoutes.router);
-  app.use("/api/leaderboard", createLeaderboardRoutes(accounts, scheduler, config.jwtSecret));
+  app.use("/api/leaderboard", createLeaderboardRoutes(accounts, scheduler, config.jwtSecret, users));
 
   app.get("/api/health", (_req, res) => res.json({ ok: true }));
   if (config.webRoot) app.use(express.static(config.webRoot));

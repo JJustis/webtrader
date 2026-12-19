@@ -70,7 +70,7 @@ export function handleManualOverride(
   const cost = shares * cap;
   if (cost > broker.account.cash) return; // insufficient cash -- quietly wait, same as normal buyLow
   try {
-    broker.submitLimit(symbol, "BUY", shares, cap, "autobot (manual override)", nowTs);
+    broker.submitLimit(symbol, "BUY", shares, cap, "autobot (manual override)", nowTs, false, true);
     log(`MANUAL OVERRIDE: BUY ${shares} ${symbol} @ $${cap.toFixed(2)} (fixed, $${override.dollars.toFixed(2)} alloted)`);
   } catch (e) {
     log(`MANUAL OVERRIDE BUY failed ${symbol}: ${(e as Error).message}`);

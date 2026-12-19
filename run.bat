@@ -1,6 +1,16 @@
 @echo off
 setlocal
 
+REM Always run from this script's own folder.
+cd /d "%~dp0"
+if not exist "packages\shared\package.json" (
+    echo ERROR: This script must live in the trader folder that contains
+    echo        the "packages" folder. Re-extract webtrader.zip whole and
+    echo        run run.bat from that folder.
+    pause
+    exit /b 1
+)
+
 echo ============================================
 echo  C++ Trader (web) - starting
 echo ============================================

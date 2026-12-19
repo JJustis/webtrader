@@ -23,6 +23,8 @@ function makeDeps(overrides: Partial<EvaluateDeps> = {}): EvaluateDeps {
     flatTrendBars: null,
     weeklyTrend: "",
     openPositionCount: 0,
+    buyWarmupRemainingSec: 0,
+    spikeAvg: null,
     log: () => {},
     ...overrides,
   };
@@ -83,6 +85,32 @@ describe("evaluate() -- buy side", () => {
     const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
     warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
     deps.state.sentiment.score = -5; // aggressiveness 0.3 -> minSentiment 0, -5 fails
+
+    const acted = evaluate(deps);
+    expect(acted).toBe(false);
+    expect(deps.broker.account.orders.length).toBe(0);
+  });
+
+  it("repeated level trends lift neutral sentiment over the buy gate", () => {
+    const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
+    warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
+    // Flat news score, but the intraday timeline showed the previous
+    // day's low repeating its rally five times (+2.0 bonus).
+    deps.state.sentiment.score = -1; // alone: below the gate
+    deps.state.sentiment.bounce = 2.0; // level repeats: -1 + 2 = +1 clears it
+
+    const acted = evaluate(deps);
+    expect(acted).toBe(true);
+    expect(deps.broker.account.orders.filter((o) => o.side === "BUY").length).toBe(1);
+  });
+
+  it("negative level repeats sink sentiment below the buy gate", () => {
+    const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
+    warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
+    // Mildly positive news, but the high zone kept rejecting and
+    // falling away (-2.0 bonus): net negative, no buy.
+    deps.state.sentiment.score = 1;
+    deps.state.sentiment.bounce = -2.0;
 
     const acted = evaluate(deps);
     expect(acted).toBe(false);
@@ -291,5 +319,36 @@ describe("evaluate() -- holding a position, exits", () => {
     expect(buyOrders.length).toBe(1);
     expect(buyOrders[0].shares).toBe(5);
     expect(buyOrders[0].note).toContain("cover short");
+  });
+});
+
+describe("evaluate() -- market-open warmup and spike-swing proportion", () => {
+  it("refuses buys during the market-open warmup", () => {
+    const deps = makeDeps({ livePrice: 95, nowTs: 2000, buyWarmupRemainingSec: 600 });
+    warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
+    const logs: string[] = [];
+    deps.log = (m) => logs.push(m);
+    const acted = evaluate(deps);
+    expect(acted).toBe(false);
+    expect(deps.broker.account.orders.length).toBe(0);
+    expect(logs.some((m) => m.includes("warmup"))).toBe(true);
+  });
+
+  it("refuses buys while swings are out of proportion with the expectation", () => {
+    const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
+    warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
+    deps.spikeAvg = { prevDayAvgPct: 10, recentAvgPct: 0.2, expectedPct: 7.06, inProportion: false, prevDaySwings: 3 };
+    const acted = evaluate(deps);
+    expect(acted).toBe(false);
+    expect(deps.broker.account.orders.length).toBe(0);
+  });
+
+  it("buys when swings are in proportion and every other gate passes", () => {
+    const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
+    warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
+    deps.spikeAvg = { prevDayAvgPct: 10, recentAvgPct: 9.5, expectedPct: 9.85, inProportion: true, prevDaySwings: 3 };
+    const acted = evaluate(deps);
+    expect(acted).toBe(true);
+    expect(deps.broker.account.orders.some((o) => o.side === "BUY")).toBe(true);
   });
 });

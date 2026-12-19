@@ -94,6 +94,26 @@ export class GeneticTuner {
     return this.population[this.bestIdx];
   }
 
+  // Read-only view of the whole population -- simulation accounts
+  // score every genome against the same replayed day of swings.
+  populationView(): Genome[] {
+    return this.population;
+  }
+
+  // Simulation-only batch training: every genome is scored against
+  // the SAME replayed day of possible buy/sell pairs (avgCaptures[i]
+  // = genome i's average swing capture over that day, 0..1), then one
+  // full generation evolves. This is the fast path a simulation-only
+  // account uses -- no real trades needed, one generation per pass.
+  trainOnDay(avgCaptures: number[]): void {
+    if (avgCaptures.length !== this.populationSize) return;
+    for (let i = 0; i < this.populationSize; i++) {
+      this.trainFitness[i].push(clamp(avgCaptures[i], 0, 1));
+    }
+    this.tradeCount += this.populationSize;
+    this.evolve();
+  }
+
   currentValidationFitness(): number {
     return avgFitness(this.validationFitness[this.bestIdx]);
   }
@@ -104,11 +124,25 @@ export class GeneticTuner {
 
   // Call once per closed position with its realized P&L.
   recordTrade(pnl: number): void {
+    this.pushFitness(pnl);
+  }
+
+  // Swing-capture training: fitness = the share of the window's
+  // theoretical maximum profit the account's real trades captured
+  // (0..1, see backtest.ts's swingCapture). Feeding this alongside raw
+  // P&L makes the GA evolve toward wide-swing captures -- lowball
+  // entries that ride the whole swing -- instead of penny-to-penny
+  // trades that only ever catch the first tick of a trend.
+  recordSwingCapture(capture: number): void {
+    this.pushFitness(Math.max(0, Math.min(1, capture)) * 10.0); // 0..10: a perfect capture outranks a $1 scalp
+  }
+
+  private pushFitness(sample: number): void {
     this.tradeCount++;
     if (this.tradeCount % this.validationEveryNth === 0) {
-      this.validationFitness[this.bestIdx].push(pnl);
+      this.validationFitness[this.bestIdx].push(sample);
     } else {
-      this.trainFitness[this.bestIdx].push(pnl);
+      this.trainFitness[this.bestIdx].push(sample);
     }
     this.tradesSinceEvolve++;
     if (this.tradesSinceEvolve >= this.evolveEvery) {

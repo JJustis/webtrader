@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { theme, buyColor, sellColor } from "../theme";
-import { AccountSnapshot, BarView, MarketDetailKind, NewsView, OrderView, SymbolView } from "../types";
+import { AccountSnapshot, BarView, MarketDetailKind, NewsView, OrderView, SimLegView, SymbolView } from "../types";
 import { AuthedFetch } from "./AccountControls";
 import { PriceChart, HistoryChart } from "./PriceChart";
 import { AvgProfitRates } from "./AvgProfitRates";
@@ -65,6 +65,10 @@ export function SymbolTab({
 
   const [historyKind, setHistoryKind] = useState<MarketDetailKind | null>(null);
   const [bars, setBars] = useState<BarView[] | null>(null);
+  // Training data for the loaded history view: the ideal buy/sell pairs
+  // the backtest found in the same window, shown as diamond markers so
+  // you can see where buys and sells would have been.
+  const [simLegs, setSimLegs] = useState<SimLegView[] | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [news, setNews] = useState<NewsView[] | null>(null);
@@ -106,9 +110,20 @@ export function SymbolTab({
     }
     setHistoryLoading(true);
     setHistoryError(null);
+    setSimLegs(null);
     try {
       const data = await authedFetch(`/api/accounts/${accountId}/market/${symbol}/${kind}`);
       setBars(data.bars ?? []);
+      // Matching training data for the same window (1d -> the current
+      // 24 hours, longer views -> the 20-week backtest). Optional: the
+      // chart still renders if the simulation is unavailable.
+      const simKind = kind === "1d" ? "24h" : "20w";
+      try {
+        const sim = await authedFetch(`/api/accounts/${accountId}/backtest/${symbol}?kind=${simKind}`);
+        setSimLegs(sim.legs ?? []);
+      } catch {
+        setSimLegs(null);
+      }
     } catch (e) {
       setHistoryError((e as Error).message);
     } finally {
@@ -345,7 +360,9 @@ export function SymbolTab({
         </div>
         {historyLoading && <p className="hint">Loading price history…</p>}
         {historyError && <p className="hint down">{historyError}</p>}
-        {!historyLoading && !historyError && bars && <HistoryChart bars={bars} label={historyKind ?? "price"} orders={symbolOrders} />}
+        {!historyLoading && !historyError && bars && (
+          <HistoryChart bars={bars} label={historyKind ?? "price"} orders={symbolOrders} simLegs={simLegs ?? undefined} />
+        )}
         {!historyLoading && !bars && !historyError && <p className="hint">Choose a range to load it from Yahoo Finance.</p>}
       </section>
 

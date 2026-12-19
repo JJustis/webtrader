@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AccountSnapshot } from "../types";
+import { SimulationLab } from "./SimulationLab";
 
 export type AuthedFetch = (path: string, options?: RequestInit) => Promise<any>;
 
@@ -33,6 +34,40 @@ export function AccountControls({
   const [boostDraft, setBoostDraft] = useState<number | null>(null);
   // Diversifier slider, same drag-then-commit pattern.
   const [diversifierDraft, setDiversifierDraft] = useState<number | null>(null);
+  // Hovering a stock's ticker in the Stocks panel opens the Simulation
+  // Lab preview (ideal swings + arm swing trade) as a floating modal.
+  const [simSymbol, setSimSymbol] = useState<string | null>(null);
+  const [simPinned, setSimPinned] = useState(false);
+  const simHoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  function hoverSim(symbol: string | null): void {
+    if (simPinned) return;
+    if (simHoverTimer.current) clearTimeout(simHoverTimer.current);
+    if (!symbol) {
+      simHoverTimer.current = setTimeout(() => setSimSymbol(null), 250);
+      return;
+    }
+    simHoverTimer.current = setTimeout(() => setSimSymbol(symbol), 300);
+  }
+
+  // Moving the mouse onto the preview cancels the pending close so the
+  // user can reach it and click Full view / Arm swing trade.
+  function keepSimOpen(): void {
+    if (simHoverTimer.current) clearTimeout(simHoverTimer.current);
+  }
+
+  async function armSwing(symbol: string, buyPrice: number, sellPrice: number, dollars: number): Promise<string> {
+    await authedFetch(`/api/accounts/${accountId}/override`, {
+      method: "PUT",
+      body: JSON.stringify({ symbol, buyPrice, sellPrice, dollars }),
+    });
+    return `Swing trade armed: buy ${symbol} at $${buyPrice.toFixed(2)} ($${dollars.toFixed(0)}), sell at $${sellPrice.toFixed(2)} -- overrides the auto strategy.`;
+  }
+
+  useEffect(() => {
+    setSimPinned(false);
+    setSimSymbol(null);
+  }, [accountId]);
 
   const run = useCallback(
     async (action: () => Promise<void>) => {
@@ -108,6 +143,22 @@ export function AccountControls({
           <div className="row">
             {toggle("enabled", "Automatic trading")}
             {toggle("auto_discover", "Find stocks automatically")}
+            <button
+              type="button"
+              className={`btn${snapshot?.training ? " primary" : " quiet"}`}
+              disabled={!snapshot}
+              title="Replay the previous trading days start to finish -- buy at each spike down, sell at each spike up -- to train the GA"
+              onClick={() =>
+                run(async () => {
+                  await authedFetch(`/api/accounts/${accountId}/training`, {
+                    method: "POST",
+                    body: JSON.stringify({ enabled: !snapshot?.training }),
+                  });
+                })
+              }
+            >
+              {snapshot?.training ? "Training… (click to stop)" : "Start training"}
+            </button>
           </div>
         </div>
         {!settings.enabled && (
@@ -178,6 +229,26 @@ export function AccountControls({
       <section className="card">
         <div className="card-head">
           <h3>Stocks</h3>
+          {simSymbol && snapshot?.openSymbols.includes(simSymbol) && (
+            <SimulationLab
+              key={simSymbol}
+              symbol={simSymbol}
+              accountId={accountId}
+              authedFetch={authedFetch}
+              onError={onError}
+              onArm={(d) => armSwing(simSymbol, d.buyPrice, d.sellPrice, d.dollars)}
+              onMouseEnter={keepSimOpen}
+              onClose={() => {
+                setSimSymbol(null);
+                setSimPinned(false);
+              }}
+              onPin={(s) => {
+                setSimPinned(true);
+                setSymbol(s);
+                symbolAction("open-symbol", s);
+              }}
+            />
+          )}
           {snapshot && (
             <form
               className="row"
@@ -229,6 +300,7 @@ export function AccountControls({
                     }
                     onSell={() => symbolAction("sell", s)}
                     onRemove={() => symbolAction("close-symbol", s)}
+                    onHover={hoverSim}
                   />
                 ))}
               </div>
@@ -258,6 +330,7 @@ function SymbolRow({
   onSet,
   onSell,
   onRemove,
+  onHover,
 }: {
   symbol: string;
   price: number | undefined;
@@ -269,6 +342,8 @@ function SymbolRow({
   onSet: (prices: Prices) => void;
   onSell: () => void;
   onRemove: () => void;
+  /** hovering the ticker opens the Simulation Lab preview */
+  onHover?: (symbol: string | null) => void;
 }) {
   const [buy, setBuy] = useState(String(override?.buy_price ?? ""));
   const [sell, setSell] = useState(String(override?.sell_price ?? ""));
@@ -286,7 +361,7 @@ function SymbolRow({
         onSet({ buyPrice: value(buy), sellPrice: value(sell), dollars: value(dollars) });
       }}
     >
-      <strong className="stock-name">
+      <strong className="stock-name" onMouseEnter={() => onHover?.(symbol)} onMouseLeave={() => onHover?.(null)}>
         {symbol}
         {override && <small className="up">your prices</small>}
         {closed && <small style={{ color: "var(--warn)" }}>market closed</small>}

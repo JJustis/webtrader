@@ -46,7 +46,12 @@ export function SymbolDiagnostic({
   const [chartError, setChartError] = useState<string | null>(null);
   const [chartLoading, setChartLoading] = useState(false);
 
-  const [sellAt, setSellAt] = useState("");
+  // Swing trade: buy at the low, sell at the high (both are optional;
+  // only a sell target works too). Saved through the override route,
+  // so these prices replace the automatic strategy for this symbol.
+  const [lowPrice, setLowPrice] = useState(override?.buy_price ? String(override.buy_price) : "");
+  const [highPrice, setHighPrice] = useState(override?.sell_price ? String(override.sell_price) : "");
+  const [amount, setAmount] = useState(override?.dollars ? String(override.dollars) : "");
   const [selling, setSelling] = useState(false);
   const [done, setDone] = useState<string | null>(null);
 
@@ -62,7 +67,9 @@ export function SymbolDiagnostic({
     setChartKind("1w");
     setBars(null);
     setChartError(null);
-    setSellAt("");
+    setLowPrice("");
+    setHighPrice("");
+    setAmount("");
     setDone(null);
     setManualMode(false);
     setOrderPrice("");
@@ -92,40 +99,71 @@ export function SymbolDiagnostic({
     // accountId/symbol guard against a stale panel after switching accounts.
   }, [symbol, chartKind, accountId, authedFetch]);
 
-  // Prefill the sell box once the price is known (2% above the last
-  // price), unless the user already typed something.
+  // Prefill the swing prices once the quote is known (2% below/above
+  // the last price), unless the user already typed something.
   useEffect(() => {
-    if (price > 0 && sellAt === "") setSellAt((price * 1.02).toFixed(2));
+    if (!(price > 0)) return;
+    if (lowPrice === "") setLowPrice((price * 0.98).toFixed(2));
+    if (highPrice === "") setHighPrice((price * 1.02).toFixed(2));
+    if (amount === "") {
+      const d = override?.dollars || Math.min(1000, snapshot.cash);
+      if (d > 0) setAmount(d.toFixed(2));
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [price]);
 
-  async function submitSellTarget() {
-    const target = Number(sellAt);
-    if (!Number.isFinite(target) || target <= 0) {
-      onError("Enter a price above 0.");
+  const parsedLow = lowPrice.trim() === "" ? null : Number(lowPrice);
+  const parsedHigh = highPrice.trim() === "" ? null : Number(highPrice);
+  const swingSpecified =
+    parsedLow !== null && parsedHigh !== null && parsedHigh > parsedLow ? parsedHigh - parsedLow : 0;
+
+  async function submitSwing() {
+    if (parsedLow === null && parsedHigh === null) {
+      onError("Enter a buy low, a sell high, or both.");
       return;
+    }
+    if (parsedLow !== null && (!Number.isFinite(parsedLow) || parsedLow <= 0)) {
+      onError("Buy low must be a price above 0.");
+      return;
+    }
+    if (parsedHigh !== null && (!Number.isFinite(parsedHigh) || parsedHigh <= 0)) {
+      onError("Sell high must be a price above 0.");
+      return;
+    }
+    if (parsedLow !== null && parsedHigh !== null && parsedHigh <= parsedLow) {
+      onError("Sell high must be above buy low.");
+      return;
+    }
+    let dollars: number | null = null;
+    if (parsedLow !== null) {
+      dollars = Number(amount);
+      if (!Number.isFinite(dollars) || dollars < parsedLow) {
+        onError("Buy amount must cover at least one share at the low price.");
+        return;
+      }
     }
     setSelling(true);
     onError(null);
     setDone(null);
     try {
-      // Keep any existing buy target; the backend replaces the whole
-      // override, so pass its buy_price/dollars straight through.
-      const existing = override;
       await authedFetch(`/api/accounts/${accountId}/override`, {
         method: "PUT",
-        body: JSON.stringify({
-          symbol,
-          sellPrice: target,
-          buyPrice: existing?.buy_price ?? null,
-          dollars: existing?.buy_price ? existing.dollars : null,
-        }),
+        body: JSON.stringify({ symbol, buyPrice: parsedLow, sellPrice: parsedHigh, dollars }),
       });
-      setDone(
-        shares > 0
-          ? `Sell target set at ${money(target)} -- your ${shares} shares sell when the price reaches it.`
-          : `Sell target set at ${money(target)} -- the engine will sell at this price once you hold shares.`
-      );
+      if (parsedLow !== null && parsedHigh !== null) {
+        const swing = parsedHigh - parsedLow;
+        setDone(
+          `Swing trade armed: buy at ${money(parsedLow)} -> sell at ${money(parsedHigh)} (${money(swing)} swing, ${((swing / parsedLow) * 100).toFixed(2)}%). It replaces the automatic strategy for ${symbol}.`
+        );
+      } else if (parsedHigh !== null) {
+        setDone(
+          shares > 0
+            ? `Sell target set at ${money(parsedHigh)} -- your ${shares} shares sell when the price reaches it.`
+            : `Sell target set at ${money(parsedHigh)} -- the engine will sell at this price once you hold shares.`
+        );
+      } else {
+        setDone(`Buy target set at ${money(parsedLow!)} -- the engine buys when the price drops to it.`);
+      }
     } catch (e) {
       onError((e as Error).message);
     } finally {
@@ -142,7 +180,10 @@ export function SymbolDiagnostic({
         method: "PUT",
         body: JSON.stringify({ symbol, sellPrice: null, buyPrice: null, dollars: null }),
       });
-      setDone("Sell target cleared.");
+      setLowPrice("");
+      setHighPrice("");
+      setAmount("");
+      setDone("Your prices cleared -- the automatic strategy is back in charge.");
     } catch (e) {
       onError((e as Error).message);
     } finally {
@@ -245,8 +286,8 @@ export function SymbolDiagnostic({
         />
         <Stat
           label="Next resting buy"
-          value={nextBuy ? money(nextBuy.limitPrice) : "—"}
-          valueColor={nextBuy ? sellColor : undefined}
+          value={nextBuy ? money(nextBuy.limitPrice) : override?.buy_price ? `${money(override.buy_price)} (armed)` : "—"}
+          valueColor={nextBuy || override?.buy_price ? sellColor : undefined}
           note={`${openOrders.length} open ${openOrders.length === 1 ? "order" : "orders"}`}
         />
         <Stat
@@ -274,26 +315,51 @@ export function SymbolDiagnostic({
         className="row diag-sell"
         onSubmit={(e) => {
           e.preventDefault();
-          submitSellTarget();
+          submitSwing();
         }}
       >
         <label className="field">
-          Sell at ($)
+          Buy low ($)
           <input
             inputMode="decimal"
-            aria-label={`Sell ${symbol} at price`}
-            placeholder={price > 0 ? (price * 1.02).toFixed(2) : "0.00"}
-            value={sellAt}
-            onChange={(e) => setSellAt(e.target.value)}
+            aria-label={`Buy ${symbol} low price`}
+            placeholder={price > 0 ? (price * 0.98).toFixed(2) : "0.00"}
+            value={lowPrice}
+            onChange={(e) => setLowPrice(e.target.value)}
           />
         </label>
-        <button type="submit" className="btn primary" disabled={selling || !sellAt}>
-          {selling ? "Setting…" : "Set sell target"}
+        <label className="field">
+          Sell high ($)
+          <input
+            inputMode="decimal"
+            aria-label={`Sell ${symbol} high price`}
+            placeholder={price > 0 ? (price * 1.02).toFixed(2) : "0.00"}
+            value={highPrice}
+            onChange={(e) => setHighPrice(e.target.value)}
+          />
+        </label>
+        <label className="field">
+          Buy amount ($)
+          <input
+            inputMode="decimal"
+            aria-label={`${symbol} swing buy amount`}
+            placeholder="1000.00"
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+          />
+        </label>
+        <button type="submit" className="btn primary" disabled={selling || (parsedLow === null && parsedHigh === null)}>
+          {selling ? "Setting…" : "Arm swing trade"}
         </button>
         {(override?.sell_price || override?.buy_price) && (
           <button type="button" className="btn quiet" disabled={selling} onClick={clearTargets}>
             Clear targets
           </button>
+        )}
+        {swingSpecified > 0 && (
+          <span className="hint">
+            swing {money(swingSpecified)} ({((swingSpecified / (parsedLow ?? 1)) * 100).toFixed(2)}%)
+          </span>
         )}
         {done && (
           <span className="hint" style={{ color: theme.up }}>
@@ -301,6 +367,10 @@ export function SymbolDiagnostic({
           </span>
         )}
       </form>
+      <p className="hint">
+        Buy low and sell high are your own prices: the engine buys at the low, sells at the high, and overrides the automatic
+        strategy for {symbol} until cleared. Leave one blank to use only the other.
+      </p>
 
       <div className="diag-manual">
         <label className="diag-toggle">

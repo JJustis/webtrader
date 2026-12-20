@@ -69,6 +69,10 @@ export function SymbolTab({
   // the backtest found in the same window, shown as diamond markers so
   // you can see where buys and sells would have been.
   const [simLegs, setSimLegs] = useState<SimLegView[] | null>(null);
+  // Past-week view on the live chart card: "live" = the quote tape,
+  // "week" = the last week of 5-minute bars with training diamonds.
+  const [chartView, setChartView] = useState<"live" | "week">("live");
+  const [weekBars, setWeekBars] = useState<BarView[] | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [news, setNews] = useState<NewsView[] | null>(null);
@@ -87,6 +91,9 @@ export function SymbolTab({
     setNewsError(null);
     setLimit("");
     setQty("10");
+    setChartView("live");
+    setWeekBars(null);
+    setSimLegs(null);
   }, [symbol]);
 
   useEffect(() => {
@@ -117,7 +124,7 @@ export function SymbolTab({
       // Matching training data for the same window (1d -> the current
       // 24 hours, longer views -> the 20-week backtest). Optional: the
       // chart still renders if the simulation is unavailable.
-      const simKind = kind === "1d" ? "24h" : "20w";
+      const simKind = kind === "1d" ? "24h" : kind === "1w" ? "1w" : "20w";
       try {
         const sim = await authedFetch(`/api/accounts/${accountId}/backtest/${symbol}?kind=${simKind}`);
         setSimLegs(sim.legs ?? []);
@@ -128,6 +135,24 @@ export function SymbolTab({
       setHistoryError((e as Error).message);
     } finally {
       setHistoryLoading(false);
+    }
+  }
+
+  // Past-week view for the chart card: a week of 5-minute bars plus
+  // the training swings for the same window.
+  async function loadWeek() {
+    onError(null);
+    try {
+      const data = await authedFetch(`/api/accounts/${accountId}/market/${symbol}/1w`);
+      setWeekBars(data.bars ?? []);
+      try {
+        const sim = await authedFetch(`/api/accounts/${accountId}/backtest/${symbol}?kind=1w`);
+        setSimLegs(sim.legs ?? []);
+      } catch {
+        /* the chart still renders without the simulation */
+      }
+    } catch (e) {
+      onError((e as Error).message);
     }
   }
 
@@ -257,6 +282,26 @@ export function SymbolTab({
       <section className="card">
         <div className="card-head">
           <h3>Price chart</h3>
+          <div className="row">
+            <button
+              type="button"
+              className={`btn ${chartView === "live" ? "primary" : "quiet"}`}
+              onClick={() => setChartView("live")}
+            >
+              Live
+            </button>
+            <button
+              type="button"
+              className={`btn ${chartView === "week" ? "primary" : "quiet"}`}
+              title="The past week of 5-minute bars, with the training buys/sells marked"
+              onClick={() => {
+                setChartView("week");
+                if (!weekBars) void loadWeek();
+              }}
+            >
+              Past week
+            </button>
+          </div>
           <span className="hint">
             {nextBuy ? (
               <>
@@ -275,7 +320,13 @@ export function SymbolTab({
             )}
           </span>
         </div>
-        <PriceChart symbol={symbol} history={history} orders={symbolOrders} lastPrice={price} closed={view?.closedMarket ?? false} />
+        {chartView === "live" ? (
+          <PriceChart symbol={symbol} history={history} orders={symbolOrders} lastPrice={price} closed={view?.closedMarket ?? false} />
+        ) : weekBars ? (
+          <HistoryChart bars={weekBars} label="Past week (5-minute bars)" orders={symbolOrders} simLegs={simLegs ?? undefined} />
+        ) : (
+          <p className="hint">loading the past week…</p>
+        )}
       </section>
 
       <section className="card">
@@ -346,6 +397,9 @@ export function SymbolTab({
           <div className="row">
             <button className={`btn ${historyKind === "1d" ? "primary" : ""}`} onClick={() => loadHistory("1d")}>
               1 Day
+            </button>
+            <button className={`btn ${historyKind === "1w" ? "primary" : ""}`} onClick={() => loadHistory("1w")}>
+              1 Week
             </button>
             <button className={`btn ${historyKind === "20w" ? "primary" : ""}`} onClick={() => loadHistory("20w")}>
               20 Week

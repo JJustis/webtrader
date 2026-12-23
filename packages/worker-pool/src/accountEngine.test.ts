@@ -328,7 +328,7 @@ describe("AccountEngine user controls", () => {
   });
 
   it("a manual sell price below cost fills at market value when reached", async () => {
-    const { engine, tick } = setup();
+    const { engine, tick, logs } = setup();
     engine.openSymbol("ABC");
     await buyIn(tick);
     const avg = engine.account.positions.ABC.avg_price;
@@ -338,7 +338,12 @@ describe("AccountEngine user controls", () => {
     await tick(target + 1, 12); // places the SELL at the user's price
     await tick(target + 1, 12); // reaches it -> fills at the market price, below cost
     expect(engine.account.positions.ABC.shares).toBe(0);
-    expect(engine.account.realized_pnl).toBeLessThan(0);
+    // The manual SELL itself closed below cost (the account total can
+    // include other profitable trades the autobot took in between).
+    const manualSell = engine.account.orders
+      .filter((o) => o.side === "SELL" && o.status === "FILLED")
+      .pop();
+    expect(manualSell?.pnl).toBeLessThan(0);
   });
 
   it("panic sells every position at market even below cost and clears user prices", async () => {

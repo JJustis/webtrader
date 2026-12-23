@@ -225,10 +225,13 @@ export function evaluate(deps: EvaluateDeps): boolean {
     !weeklyDown &&
     sentiment >= minSentiment &&
     hasPositionCapacity(deps.openPositionCount, effectiveMaxPositions(settings)) &&
-    haveAvg &&
     momentumOk
   ) {
-    return buyLow(deps, buyTriggerPrice, swingAvg, sentiment, haveHigh ? swingLow : 0.0, swingHigh, haveHigh);
+    // The 5-minute tape mean (haveAvg) only sizes fallback targets --
+    // it is NOT a buy precondition. Rotating symbols are quoted about
+    // every 90 seconds and can never hold five fresh samples, which
+    // locked most of the watchlist out of buying forever.
+    return buyLow(deps, buyTriggerPrice, haveAvg ? swingAvg : buyTriggerPrice, sentiment, haveHigh ? swingLow : 0.0, swingHigh, haveHigh);
   }
 
   const reasons: string[] = [];
@@ -241,7 +244,6 @@ export function evaluate(deps: EvaluateDeps): boolean {
     reasons.push(`20-week trend is down (nullifies day/5m uptrends, sentiment weighted as ${Math.min(sentiment, -10).toFixed(1)})`);
   } else if (sentiment < minSentiment) reasons.push(`sentiment ${sentiment}`);
   if (!hasPositionCapacity(deps.openPositionCount, effectiveMaxPositions(settings))) reasons.push("max positions reached");
-  if (!haveAvg) reasons.push("not enough swing history");
   if (!momentumOk) reasons.push(`already climbing (${momentum >= 0 ? "+" : ""}${momentum.toFixed(2)}% last 20s)`);
   log(`no buy: ${reasons.join(", ")}`);
   return false;
@@ -401,7 +403,10 @@ function evaluateHolding(
   if (haveHigh) {
     sellHigh(deps, pos, swingHigh);
   } else {
-    log("holding, not enough swing history for a sell target yet");
+    // No 5-minute range yet: rest the highball at the day's expected
+    // swing above the entry instead of refusing to sell.
+    const expected = deps.spikeAvg ? Math.max(0.5, deps.spikeAvg.expectedPct) : 0.5;
+    sellHigh(deps, pos, Math.max(pos.avg_price * (1.0 + expected / 100.0), sellPrice));
   }
   return false;
 }

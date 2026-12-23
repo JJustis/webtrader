@@ -131,7 +131,8 @@ async function handleMessage(msg: WorkerInboundMessage): Promise<void> {
       break;
     case "tick": {
       if (!engine) return;
-      await engine.checkMirrors();
+      const eng = engine;
+      await eng.checkMirrors();
       // Hundreds of watched symbols cannot all get a fresh quote every
       // 3s: fetches run sequentially and Yahoo rate-limits. Symbols
       // with money or user intent on the line (a position, resting
@@ -147,10 +148,24 @@ async function handleMessage(msg: WorkerInboundMessage): Promise<void> {
       const sliceCount = Math.max(1, Math.ceil(rotating.length / sliceSize));
       const sliceStart = (tickRotation++ % sliceCount) * sliceSize;
       const slice = rotating.slice(sliceStart, sliceStart + sliceSize);
-      for (const symbol of [...priority, ...slice]) {
+      const targets = [...priority, ...slice];
+      // Prefetch every quote in parallel batches FIRST: sequential
+      // fetches made a tick take 15-40s (the scheduler drops ticks
+      // while the worker runs), so every position's live P&L and every
+      // resting order lagged the market by that much -- slippage on
+      // every trade. Prefetch populates the cached market port, so
+      // each tickSymbol below gets its quote instantly and only the
+      // decision logic runs serially.
+      const CONCURRENCY = 8;
+      for (let i = 0; i < targets.length; i += CONCURRENCY) {
+        await Promise.allSettled(
+          targets.slice(i, i + CONCURRENCY).map((s) => eng.prefetchQuote(s, msg.nowTs))
+        );
+      }
+      for (const symbol of targets) {
         try {
           await engine.tickSymbol(symbol, msg.nowTs);
-          await engine.refreshAlpacaLiveQuote(symbol);
+          if (priority.includes(symbol)) await engine.refreshAlpacaLiveQuote(symbol);
         } catch (e) {
           send({ type: "error", message: `${symbol}: ${(e as Error).message}` });
         }

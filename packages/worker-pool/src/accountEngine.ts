@@ -908,6 +908,34 @@ export class AccountEngine {
     this.config.log(`${key}: ${message}`);
   }
 
+  /**
+   * Fetches and stores just the quote for a symbol, nothing else.
+   * The tick loop prefetches whole batches of these in parallel so
+   * each tick costs a couple of seconds instead of 15-40s of
+   * sequential fetches -- the scheduler drops ticks while the worker
+   * is busy, and slow ticks mean every order decision (and every
+   * position's live P&L) lags the market by that much again. The
+   * cached market port dedups these with tickSymbol's own fetch.
+   */
+  async prefetchQuote(symbol: string, nowTs: number): Promise<void> {
+    try {
+      const quote = await this.config.market.quote(symbol, "1d", "1m", false);
+      if (!(quote.price > 0)) return;
+      this.lastPrices.set(symbol, quote.price);
+      this.lastQuotes.set(symbol, {
+        price: quote.price,
+        change: quote.change,
+        pct: quote.pct,
+        dayLow: quote.day_low,
+        dayHigh: quote.day_high,
+        fetchedAt: quote.fetched_at,
+        marketTs: quote.market_timestamp,
+      });
+    } catch {
+      // tickSymbol will retry through the normal path and log it.
+    }
+  }
+
   // One tick for one symbol: fill resting orders at the new price, then decide.
   async tickSymbol(symbol: string, nowTs: number): Promise<boolean> {
     const state = this.symbolStates.get(symbol);

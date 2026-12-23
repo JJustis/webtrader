@@ -135,17 +135,16 @@ async function handleMessage(msg: WorkerInboundMessage): Promise<void> {
       // Hundreds of watched symbols cannot all get a fresh quote every
       // 3s: fetches run sequentially and Yahoo rate-limits. Symbols
       // with money or user intent on the line (a position, resting
-      // orders, user prices) tick every cycle; the rest rotate so each
-      // is refreshed at least every ~30s (10 slices x 3s ticks). The
-      // cadence matters for more than freshness: the swing stats need
-      // 5+ distinct samples inside the 5-minute window, so a slower
-      // rotation starves rotating symbols of swing history and they
-      // can never buy anything.
+      // orders, user prices) tick every cycle; the rest rotate in
+      // fixed-size slices so a tick never runs long (the worker queue
+      // stays responsive) and the full rotation stays predictable
+      // (~30 quotes per tick, ~90s per full rotation at 1000 symbols;
+      // bar backfill keeps swing stats warm in between).
       const priority: string[] = [];
       const rotating: string[] = [];
       for (const s of engine.listOpenSymbols()) (engine.isPrioritySymbol(s) ? priority : rotating).push(s);
-      const sliceCount = Math.max(1, Math.ceil(rotating.length / 10));
-      const sliceSize = Math.ceil(rotating.length / sliceCount);
+      const sliceSize = 30;
+      const sliceCount = Math.max(1, Math.ceil(rotating.length / sliceSize));
       const sliceStart = (tickRotation++ % sliceCount) * sliceSize;
       const slice = rotating.slice(sliceStart, sliceStart + sliceSize);
       for (const symbol of [...priority, ...slice]) {

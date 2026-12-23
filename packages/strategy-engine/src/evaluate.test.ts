@@ -365,7 +365,7 @@ describe("evaluate() -- market-open warmup and spike-swing proportion", () => {
   it("refuses buys while swings are out of proportion and the price is mid-range", () => {
     const deps = makeDeps({ livePrice: 98, nowTs: 2000 });
     warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs); // window low 95
-    deps.spikeAvg = { prevDayAvgPct: 10, recentAvgPct: 0.2, expectedPct: 7.06, inProportion: false, prevDaySwings: 3 };
+    deps.spikeAvg = { dayAvgPct: 0, prevDayAvgPct: 10, recentAvgPct: 0.2, expectedPct: 7.06, inProportion: false, prevDaySwings: 3 };
     const acted = evaluate(deps);
     expect(acted).toBe(false);
     expect(deps.broker.account.orders.length).toBe(0);
@@ -374,7 +374,7 @@ describe("evaluate() -- market-open warmup and spike-swing proportion", () => {
   it("waives the proportion gate at the spike-down: the fresh window low always gets bought", () => {
     const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
     warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs); // live price AT the window low
-    deps.spikeAvg = { prevDayAvgPct: 10, recentAvgPct: 0.2, expectedPct: 7.06, inProportion: false, prevDaySwings: 3 };
+    deps.spikeAvg = { dayAvgPct: 0, prevDayAvgPct: 10, recentAvgPct: 0.2, expectedPct: 7.06, inProportion: false, prevDaySwings: 3 };
     const acted = evaluate(deps);
     expect(acted).toBe(true);
     expect(deps.broker.account.orders.some((o) => o.side === "BUY")).toBe(true);
@@ -383,7 +383,7 @@ describe("evaluate() -- market-open warmup and spike-swing proportion", () => {
   it("buys when swings are in proportion and every other gate passes", () => {
     const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
     warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
-    deps.spikeAvg = { prevDayAvgPct: 10, recentAvgPct: 9.5, expectedPct: 9.85, inProportion: true, prevDaySwings: 3 };
+    deps.spikeAvg = { dayAvgPct: 9.8, prevDayAvgPct: 10, recentAvgPct: 9.5, expectedPct: 9.85, inProportion: true, prevDaySwings: 3 };
     const acted = evaluate(deps);
     expect(acted).toBe(true);
     expect(deps.broker.account.orders.some((o) => o.side === "BUY")).toBe(true);

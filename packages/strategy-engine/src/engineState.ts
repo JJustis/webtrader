@@ -37,6 +37,19 @@ export interface SentimentCacheEntry {
    *  trend (down = strongly negative). Keeps buyability with the
    *  high-earning stocks. */
   trend?: number;
+  /** Weighted bonus from the past week's average swing (weekly bars):
+   *  the wider the week swung, the more positive this is. */
+  weeklySwing?: number;
+  /** 20-week trend bonus: +10 when the trend is +5% or more, plus one
+   *  more point for each additional 5% (+10% -> 11, +15% -> 12, ...). */
+  weeklyTrendBonus?: number;
+  /** +5 when the past week's history closed positive. */
+  weeklyHistoryBonus?: number;
+  /** Day-swing sentiment: the day's swing average earns credit --
+   *  the higher the swings it made today, the better it grades. */
+  daySwing?: number;
+  /** +1 for every profitable completed trade with this ticker. */
+  tradeWins?: number;
 }
 
 export interface SymbolState {

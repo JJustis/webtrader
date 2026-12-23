@@ -31,12 +31,14 @@ describe("trendSentimentScore -- direction now grades the stock", () => {
     expect(wide).toBeGreaterThan(narrow + 0.5);
   });
 
-  it("a negative 20-week trend is penalized strongly, an uptrend is a bonus", () => {
+  it("a negative 20-week trend is penalized; the up side earns its bonus by trend size elsewhere", () => {
     const bars = dayBars([100, 101, 100.5, 101, 100.8, 101.2, 101, 100.9, 101, 101.1, 101, 101.2], now);
     const weeklyDown = trendSentimentScore(bars, "down");
     const weeklyUp = trendSentimentScore(bars, "up");
-    expect(weeklyDown).toBeLessThan(weeklyUp - 3.5);
-    expect(weeklyUp).toBeGreaterThan(0);
+    // Down costs WEEKLY_DOWN_PENALTY; up adds nothing here (its bonus
+    // is the pct-based weeklyTrendBonus, computed at trend refresh).
+    expect(weeklyDown).toBeLessThan(weeklyUp - 2.5);
+    expect(weeklyUp).toBeGreaterThanOrEqual(0);
   });
 
   it("a wide-swing up stock beats a dead-falling 20-week downtrend stock", () => {

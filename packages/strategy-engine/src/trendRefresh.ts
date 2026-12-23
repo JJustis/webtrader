@@ -1,6 +1,7 @@
 import { SymbolState } from "./engineState.js";
 import { MarketDataPort } from "./marketDataPort.js";
 import { classifyTrend, hadBigDip } from "./trends.js";
+import { averageSwingPctFromCloses, SWING_WEEKLY_CAP, SWING_WEEKLY_WEIGHT } from "./swingAverage.js";
 
 // Faithful port of autotrader_bot.cpp's maybeRefreshWeeklyTrend()/
 // maybeRefreshYearlyTrend() -- the async fetch+classify+cache side
@@ -31,6 +32,18 @@ export async function maybeRefreshWeeklyTrend(
   state.weeklyTrend = trend;
   state.weeklyTrendTs = nowTs;
   state.weeklyTrendPct = overallPct;
+  // The last week's average swing earns sentiment credit: the wider
+  // the week swung, the better the stock grades for trading.
+  state.sentiment.weeklySwing = Math.min(SWING_WEEKLY_CAP, averageSwingPctFromCloses(closes)) * SWING_WEEKLY_WEIGHT;
+  // 20-week trend sentiment: +5% or more earns 10 points, plus one
+  // more point for each additional 5% (+10% -> 11, +15% -> 12, ...).
+  state.sentiment.weeklyTrendBonus = overallPct >= 5.0 ? 10.0 + Math.floor((overallPct - 5.0) / 5.0) : 0;
+  // A positive week's history earns +5: the stock just made money
+  // for anyone who held it the past week.
+  const lastWeek = closes.length >= 2 && closes[closes.length - 2] > 0
+    ? ((closes[closes.length - 1] - closes[closes.length - 2]) / closes[closes.length - 2]) * 100.0
+    : 0.0;
+  state.sentiment.weeklyHistoryBonus = lastWeek > 0 ? 5.0 : 0;
   log(`WEEKLY ${symbol}: ${closes.length}wk trend ${trend} (${overallPct >= 0 ? "+" : ""}${overallPct.toFixed(1)}% over the period)`);
 }
 

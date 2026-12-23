@@ -22,15 +22,17 @@ export const PREV_DAY_WEIGHT = 0.7;
 export const RECENT_WEIGHT = 0.3;
 
 export interface SwingAverageStats {
-  /** average swing size (%) of the PREVIOUS DAY's up-legs */
+  /** average swing size (%) of the DAY's up-legs (open -> now) -- weighted most */
+  dayAvgPct: number;
+  /** average swing size (%) of the PREVIOUS DAY's up-legs (fallback while today is young) */
   prevDayAvgPct: number;
   /** average swing size (%) of the up-legs in the last 25 minutes */
   recentAvgPct: number;
   /** blended expectation (%) -- what the next swing should measure */
   expectedPct: number;
-  /** true when the recent swings are within +/-10% of the expectation */
+  /** true when the recent swings are within +/-10 points of the expectation */
   inProportion: boolean;
-  /** how many previous-day swings the average was built from */
+  /** how many swings the day/prev-day average was built from */
   prevDaySwings: number;
 }
 
@@ -45,25 +47,46 @@ function averageUpLegPct(bars: Bar[]): { avgPct: number; count: number } {
   return { avgPct: avg, count: legs.length };
 }
 
+// Weighting for the weekly swing average's sentiment bonus: each 1%
+// of average weekly swing adds this much sentiment, capped at
+// SWING_WEEKLY_CAP -- a stock whose last week swung wide earns real
+// sentiment credit, a penny-trend week earns almost none.
+export const SWING_WEEKLY_WEIGHT = 0.3;
+export const SWING_WEEKLY_CAP = 15.0;
+
+/** Average up-leg swing (%) from a series of closes (e.g. weekly bars). */
+export function averageSwingPctFromCloses(closes: number[]): number {
+  const bars = closes.filter((c) => c > 0).map((c, i) => ({ t: i, o: c, h: c, l: c, c, v: 0 }));
+  return averageUpLegPct(bars).avgPct;
+}
+
 /**
- * Builds the spike-swing expectation from the previous day's bars
- * (start to finish) and the live tick tape. The recent side uses the
- * LAST `recentWindowSec` of tape -- so once the market has been open
- * 30+ minutes, that window (25 min by default) is entirely today's
- * trading; earlier in the session it simply sees whatever the tape
- * holds, and returns null until a complete swing exists.
+ * Builds the spike-swing expectation. The stock's swing history for
+ * the DAY -- open to current, its real lows and highs -- is what we
+ * weight the most. The previous day's swings back it up while today's
+ * session is young, and the last 25 minutes of live tape adapts it to
+ * right now. Returns null while no complete swing exists on either
+ * side -- not enough history to make an educated guess yet.
  */
 export function swingAverageStats(
+  dayBars: Bar[], // today's session, open -> now
   prevDayBars: Bar[],
   recentTicks: Array<[number, number]>, // [ts, price] pairs, the live tape
   nowTs: number,
   recentWindowSec: number = SPIKE_RECENT_WINDOW_SEC
 ): SwingAverageStats | null {
-  // Previous day only: everything before today's UTC day boundary.
+  // The day's own swing history first: open -> current.
   const dayStart = Math.floor(nowTs / 86400) * 86400;
-  const prevDay = prevDayBars.filter((b) => b.t < dayStart && b.t >= dayStart - 2 * 86400);
+  const today = dayBars.filter((b) => b.t >= dayStart && b.t <= nowTs);
+  const day = averageUpLegPct(today);
+  const dayStart2 = dayStart;
+  const prevDay = prevDayBars.filter((b) => b.t < dayStart2 && b.t >= dayStart2 - 2 * 86400);
   const prev = averageUpLegPct(prevDay);
-  if (prev.count === 0) return null;
+  // Weight today's swings most; fall back to yesterday while today
+  // has no complete swing yet.
+  const useDay = day.count > 0;
+  const base = useDay ? day : prev;
+  if (base.count === 0) return null;
 
   // The live tape as pseudo-bars so the same pivot code runs on it.
   const recentBars = recentTicks
@@ -72,7 +95,8 @@ export function swingAverageStats(
   const recent = averageUpLegPct(recentBars);
   if (recent.count === 0) return null;
 
-  const expectedPct = PREV_DAY_WEIGHT * prev.avgPct + RECENT_WEIGHT * recent.avgPct;
+  const basePct = useDay ? day.avgPct : prev.avgPct;
+  const expectedPct = PREV_DAY_WEIGHT * basePct + RECENT_WEIGHT * recent.avgPct;
   if (!(expectedPct > 0)) return null;
   // The band is +/- 10 percentage POINTS of swing size -- a stock
   // swinging 0.3% against an expected 0.4% is well within bounds; only
@@ -80,11 +104,12 @@ export function swingAverageStats(
   // reads as out of character.
   const tolerance = PROPORTION_TOL_PCT;
   return {
+    dayAvgPct: day.avgPct,
     prevDayAvgPct: prev.avgPct,
     recentAvgPct: recent.avgPct,
     expectedPct,
     inProportion: Math.abs(recent.avgPct - expectedPct) <= tolerance,
-    prevDaySwings: prev.count,
+    prevDaySwings: base.count,
   };
 }
 
@@ -130,10 +155,10 @@ export function trendSentimentScore(bars: Bar[], weeklyTrend: string): number {
   const swingPct = idealSwingTrades(window).maxProfitPct;
   s += Math.min(SWING_GRADE_CAP_PCT, swingPct) * SWING_GRADE_WEIGHT;
 
-  // The 20-week trend sets the floor: down = strongly negative, up =
-  // mild positive.
+  // The 20-week trend sets the floor: down = strongly negative. The
+  // up side's bonus is earned by the trend's actual size instead
+  // (state.sentiment.weeklyTrendBonus, set at trend refresh).
   if (weeklyTrend === "down") s -= WEEKLY_DOWN_PENALTY;
-  else if (weeklyTrend === "up") s += 1.0;
 
   return Math.round(s * 100) / 100;
 }

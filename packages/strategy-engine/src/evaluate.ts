@@ -104,7 +104,16 @@ function minBuySentiment(aggressiveness: number): number {
 // the more times the previous day's low/high repeated the same trend,
 // the more the stock leans tradeable.
 function effectiveSentiment(state: SymbolState): number {
-  return state.sentiment.score + (state.sentiment.bounce ?? 0) + (state.sentiment.trend ?? 0);
+  return (
+    state.sentiment.score +
+    (state.sentiment.bounce ?? 0) +
+    (state.sentiment.trend ?? 0) +
+    (state.sentiment.weeklySwing ?? 0) +
+    (state.sentiment.weeklyTrendBonus ?? 0) +
+    (state.sentiment.weeklyHistoryBonus ?? 0) +
+    (state.sentiment.daySwing ?? 0) +
+    (state.sentiment.tradeWins ?? 0)
+  );
 }
 
 function round2(v: number): number {

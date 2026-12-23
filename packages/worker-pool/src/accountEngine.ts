@@ -235,12 +235,21 @@ export class AccountEngine {
     const last = this.lastSpikeStatsTs.get(symbol) ?? 0;
     if (nowTs - last >= 60.0 || !this.spikeStatsCache.has(symbol)) {
       this.lastSpikeStatsTs.set(symbol, nowTs);
-      const prevDayBars = this.levelBarsCache.get(symbol)?.bars ?? [];
+      const bars = this.levelBarsCache.get(symbol)?.bars ?? [];
       const state = this.symbolStates.get(symbol);
       const ticks = state ? state.priceHistory : [];
       const sessionElapsed = this.sessionStartTs > 0 ? nowTs - this.sessionStartTs : Infinity;
       const window = Math.min(SPIKE_RECENT_WINDOW_SEC, sessionElapsed);
-      this.spikeStatsCache.set(symbol, prevDayBars.length > 0 ? swingAverageStats(prevDayBars, ticks, nowTs, window) : null);
+      // The day's own swing history (open -> now) weighted most;
+      // yesterday's swings back it up while today is young.
+      const dayStart = Math.floor(nowTs / 86400) * 86400;
+      const dayBars = bars.filter((b) => b.t >= dayStart);
+      const prevDayBars = bars.filter((b) => b.t < dayStart && b.t >= dayStart - 2 * 86400);
+      this.spikeStatsCache.set(symbol, bars.length > 0 ? swingAverageStats(dayBars, prevDayBars, ticks, nowTs, window) : null);
+      // Day-swing sentiment: the higher the average swing the stock
+      // has made today (open -> now), the better it grades.
+      const stats = this.spikeStatsCache.get(symbol);
+      if (stats && state) state.sentiment.daySwing = Math.min(5.0, stats.dayAvgPct) * 0.5;
     }
     return this.spikeStatsCache.get(symbol) ?? null;
   }
@@ -491,6 +500,9 @@ export class AccountEngine {
       if (s) {
         s.openTradeTs = null;
         s.openTradePeak = 0;
+        // A profitable completed trade earns the ticker +1 sentiment:
+        // it has paid this account before, so it grades higher.
+        if (pnl > 0) s.sentiment.tradeWins = (s.sentiment.tradeWins ?? 0) + 1;
       }
     } else {
       this.tradePnl.set(order.symbol, pnl);
@@ -833,7 +845,11 @@ export class AccountEngine {
       const window = bars.filter((b) => b.t >= dayAgo);
       const result = idealSwingTrades(window);
       const state = this.symbolStates.get(symbol);
-      const swingAvg = state ? swingAverageStats(bars, state.priceHistory, Date.now() / 1000) : null;
+      const nowTs = Date.now() / 1000;
+      const dayStart = Math.floor(nowTs / 86400) * 86400;
+      const swingAvg = state
+        ? swingAverageStats(bars.filter((b) => b.t >= dayStart), bars.filter((b) => b.t < dayStart), state.priceHistory, nowTs)
+        : null;
       return { maxProfit: result.maxProfit, maxProfitPct: result.maxProfitPct, legs: result.legs, bars: window, swingAvg };
     }
     if (kind === "1w") {
@@ -998,6 +1014,10 @@ export class AccountEngine {
   // it -- the more repeats, the more sentiment leans toward trading it.
   private async refreshLevelRepeats(state: SymbolState, symbol: string, nowTs: number): Promise<void> {
     const cached = this.levelBarsCache.get(symbol);
+    // Keep the tape warm even on the hourly cache hit: a symbol opened
+    // mid-session starts with a mature tape from the bars instead of
+    // logging "not enough swing history" for many minutes.
+    if (cached) backfillTapeFromBars(state, cached.bars, nowTs);
     if (cached && nowTs - cached.fetchedTs < 3600.0) return;
     try {
       // 5 days of 5-minute bars: today's extremes AND yesterday's

@@ -102,9 +102,32 @@ export function AccountControls({
       setSymbol("");
     });
 
+  // Toggles flip OPTIMISTICALLY: the checkbox moves the instant you
+  // click it and the save syncs in the background (reverted on error)
+  // -- waiting on the round trip made the switches feel dead when the
+  // worker was busy.
   const toggle = (key: "enabled" | "auto_discover" | "hyper_trade", label: string) => (
     <label className="switch">
-      <input type="checkbox" role="switch" checked={settings[key] === true} onChange={(e) => save({ [key]: e.target.checked })} />
+      <input
+        type="checkbox"
+        role="switch"
+        checked={settings[key] === true}
+        onChange={(e) => {
+          const next = e.target.checked;
+          setSettings({ ...settings, [key]: next });
+          run(async () => {
+            try {
+              await authedFetch(`/api/accounts/${accountId}/settings`, {
+                method: "PUT",
+                body: JSON.stringify({ [key]: next }),
+              });
+            } catch (err) {
+              setSettings((s) => ({ ...(s ?? {}), [key]: !next }) as Settings); // revert on failure
+              throw err;
+            }
+          });
+        }}
+      />
       {label}
     </label>
   );

@@ -102,7 +102,7 @@ export function AccountControls({
       setSymbol("");
     });
 
-  const toggle = (key: "enabled" | "auto_discover", label: string) => (
+  const toggle = (key: "enabled" | "auto_discover" | "hyper_trade", label: string) => (
     <label className="switch">
       <input type="checkbox" role="switch" checked={settings[key] === true} onChange={(e) => save({ [key]: e.target.checked })} />
       {label}
@@ -144,6 +144,7 @@ export function AccountControls({
           <div className="row">
             {toggle("enabled", "Automatic trading")}
             {toggle("auto_discover", "Find stocks automatically")}
+            {toggle("hyper_trade", "Hyper trade (buy every low, sell every spike)")}
             <button
               type="button"
               className={`btn${snapshot?.training ? " primary" : " quiet"}`}

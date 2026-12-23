@@ -83,8 +83,11 @@ const SELL_HIGH_WINDOW_SEC = 1500.0;
 // the spike-swing average has real data to work with.
 export const MARKET_OPEN_WAIT_SEC = 1200.0;
 
-function effectiveCooldown(tuner: GeneticTuner, aggressiveness: number): number {
-  return tuner.current().cooldown_sec * (1.0 - 0.8 * aggressiveness);
+function effectiveCooldown(tuner: GeneticTuner, aggressiveness: number, hyper = false): number {
+  // Hyper-trade mode trades every spike pair: quarter-length cooldowns
+  // between them.
+  const base = tuner.current().cooldown_sec * (1.0 - 0.8 * aggressiveness);
+  return hyper ? base * 0.25 : base;
 }
 function swingBufferPct(tuner: GeneticTuner, aggressiveness: number): number {
   return tuner.current().buffer_pct * (1.0 - 0.5 * aggressiveness);
@@ -169,7 +172,7 @@ export function evaluate(deps: EvaluateDeps): boolean {
 
   // Flat -- cooldown only throttles NEW entries.
   const lastTradeTs = state.lastTradeTs;
-  if (nowTs - lastTradeTs < effectiveCooldown(tuner, settings.aggressiveness)) {
+  if (nowTs - lastTradeTs < effectiveCooldown(tuner, settings.aggressiveness, settings.hyper_trade === true)) {
     log("no buy: on cooldown");
     return false;
   }
@@ -189,15 +192,23 @@ export function evaluate(deps: EvaluateDeps): boolean {
     return false;
   }
 
-  // Spike-swing proportion: the stock only gets bought while its live
-  // swings match the expectation built from the previous day (weighted
-  // most) and the last 25 minutes -- a spike behaving out of character
-  // is not traded.
+  // Spike-swing proportion: the stock's live swings should match the
+  // expectation built from the previous day (weighted most) and the
+  // last 25 minutes -- a spike behaving out of character is not chased
+  // mid-range. BUT the gate never blocks the actual spike-down entry:
+  // when the live price is sitting at (or within 0.2% of) the bottom
+  // of its recent window, this IS the low the strategy waits for --
+  // a forming swing cannot be measured yet, and missing the exact buy
+  // point would starve the account of trades.
   if (deps.spikeAvg && !deps.spikeAvg.inProportion) {
-    log(
-      `no buy: swings out of proportion -- last 25m avg ${deps.spikeAvg.recentAvgPct.toFixed(2)}% vs expected ${deps.spikeAvg.expectedPct.toFixed(2)}% (+/-10%)`
-    );
-    return false;
+    const atSpikeLow = state.swingSnapshot.hasRange && livePrice <= state.swingSnapshot.low * 1.002;
+    if (!atSpikeLow) {
+      log(
+        `no buy: swings out of proportion -- last 25m avg ${deps.spikeAvg.recentAvgPct.toFixed(2)}% vs expected ${deps.spikeAvg.expectedPct.toFixed(2)}% (+/-10%)`
+      );
+      return false;
+    }
+    log(`spike-down entry at the window low $${livePrice.toFixed(2)} -- proportion gate waived`);
   }
 
   if (
@@ -354,7 +365,10 @@ function evaluateHolding(
   }
 
   const minHold = nowTs - deps.processStartTs < START_UP_GRACE_SEC ? MIN_HOLD_STARTUP_SEC : MIN_HOLD_SEC;
-  const heldLongEnough = tradeAge >= minHold;
+  // Hyper-trade mode: no minimum hold between spike pairs -- the sell
+  // for the next spike rests as soon as the position exists.
+  const hyper = settings.hyper_trade === true;
+  const heldLongEnough = tradeAge >= minHold || hyper;
 
   // 9. 5-day flat-trend override.
   const flatInfo = deps.flatTrendBars ? classifyFlatTrend(deps.flatTrendBars) : null;
@@ -594,6 +608,15 @@ function buyLow(
   }
 
   try {
+    if (settings.hyper_trade === true) {
+      // Hyper-trade: buy AT MARKET on each low -- the pair is bought
+      // the moment the dip is seen instead of resting a lowball and
+      // hoping price returns to it.
+      broker.submitMarket(symbol, "BUY", shares, "autobot (hyper buy)", nowTs);
+      state.lastTradeTs = nowTs;
+      log(`BUY ${shares} ${symbol} MARKET (~$${cap.toFixed(2)}) -- hyper buy on the low (5min avg $${swingAvg.toFixed(2)}, sentiment ${sentiment >= 0 ? "+" : ""}${sentiment})`);
+      return true;
+    }
     broker.submitLimit(symbol, "BUY", shares, cap, "autobot (lowball)", nowTs);
     state.lastTradeTs = nowTs;
     log(`BUY ${shares} ${symbol} limit @ $${cap.toFixed(2)} -- lowball (5min avg $${swingAvg.toFixed(2)}, sentiment ${sentiment >= 0 ? "+" : ""}${sentiment})`);

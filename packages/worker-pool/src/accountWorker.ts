@@ -136,11 +136,15 @@ async function handleMessage(msg: WorkerInboundMessage): Promise<void> {
       // 3s: fetches run sequentially and Yahoo rate-limits. Symbols
       // with money or user intent on the line (a position, resting
       // orders, user prices) tick every cycle; the rest rotate so each
-      // is refreshed at least every ~60s (20 slices x 3s ticks).
+      // is refreshed at least every ~30s (10 slices x 3s ticks). The
+      // cadence matters for more than freshness: the swing stats need
+      // 5+ distinct samples inside the 5-minute window, so a slower
+      // rotation starves rotating symbols of swing history and they
+      // can never buy anything.
       const priority: string[] = [];
       const rotating: string[] = [];
       for (const s of engine.listOpenSymbols()) (engine.isPrioritySymbol(s) ? priority : rotating).push(s);
-      const sliceCount = Math.max(1, Math.ceil(rotating.length / 20));
+      const sliceCount = Math.max(1, Math.ceil(rotating.length / 10));
       const sliceSize = Math.ceil(rotating.length / sliceCount);
       const sliceStart = (tickRotation++ % sliceCount) * sliceSize;
       const slice = rotating.slice(sliceStart, sliceStart + sliceSize);
@@ -154,6 +158,7 @@ async function handleMessage(msg: WorkerInboundMessage): Promise<void> {
       }
       await engine.runDiscovery(msg.nowTs);
       await engine.runDiscoveryVolatile(msg.nowTs);
+      await engine.cullTickers(msg.nowTs);
       const sample = engine.maybeSampleEquity(msg.nowTs);
       if (sample) send({ type: "equitySample", ...sample });
       break;

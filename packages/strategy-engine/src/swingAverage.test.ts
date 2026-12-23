@@ -28,14 +28,26 @@ describe("swingAverageStats", () => {
     expect(s!.expectedPct).toBeCloseTo(10, 5);
   });
 
-  it("flags out-of-proportion swings: tiny recent tape vs a wide previous day", () => {
-    // Recent tape wiggles ~0.2% while yesterday's swings were 10%.
+  it("flags out-of-proportion swings: wildly oversized recent tape", () => {
+    // The band is +/- 10 percentage POINTS. Yesterday swung ~10%; a
+    // recent tape spiking 30%+ legs is genuinely out of character.
+    const ticks: Array<[number, number]> = [];
+    const prices = [100, 115, 130, 115, 100, 115, 130];
+    prices.forEach((p, i) => ticks.push([nowTs - (prices.length - i) * 60, p]));
+    const s = swingAverageStats(prevDayBars(), ticks, nowTs);
+    expect(s).not.toBeNull();
+    expect(s!.inProportion).toBe(false);
+  });
+
+  it("a slightly smaller recent tape stays in proportion (0.2% vs 10% is only 9.8 points)", () => {
+    // Recent tape wiggles ~0.2% while yesterday's swings were 10% --
+    // 9.8 points apart, inside the +/- 10 point band.
     const ticks: Array<[number, number]> = [];
     const prices = [100, 100.1, 100.2, 100.1, 100, 100.1, 100.2];
     prices.forEach((p, i) => ticks.push([nowTs - (prices.length - i) * 60, p]));
     const s = swingAverageStats(prevDayBars(), ticks, nowTs);
     expect(s).not.toBeNull();
-    expect(s!.inProportion).toBe(false);
+    expect(s!.inProportion).toBe(true);
   });
 
   it("returns null without a complete previous day", () => {

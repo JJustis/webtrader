@@ -19,6 +19,10 @@ import {
   newSymbolState,
   replayDayTrades,
   scoreHeadlines,
+  CULL_EVERY_SEC,
+  CULL_MAX_PER_CYCLE,
+  CULL_MIN_WATCHLIST,
+  type CullCandidate,
   type ReplayResult,
 } from "@cpptrader/strategy-engine";
 import { AlpacaAdapter, AlpacaNoSharesError } from "@cpptrader/broker-adapter";
@@ -30,6 +34,7 @@ import {
   swingAverageStats,
   trendSentimentScore,
   MARKET_OPEN_WAIT_SEC,
+  SPIKE_RECENT_WINDOW_SEC,
   type SwingAverageStats,
 } from "@cpptrader/strategy-engine";
 import type { BacktestLeg } from "./protocol.js";
@@ -44,7 +49,7 @@ export const MARKET_CLOSED_AFTER_SEC = 180;
 // money-on-the-line symbols every cycle and rotates the rest (see
 // accountWorker's tick case) -- watching a symbol costs almost nothing
 // between its rotated refreshes.
-export const MAX_WATCHED_SYMBOLS = 300;
+export const MAX_WATCHED_SYMBOLS = 1000;
 
 interface PendingMirror {
   id: string;
@@ -202,15 +207,30 @@ export class AccountEngine {
   // Seconds left in the market-open warmup: the account watches the
   // tape for MARKET_OPEN_WAIT_SEC after open before its first
   // automatic buys. 0 once the wait is over.
-  private buyWarmupRemainingSec(nowTs: number): number {
+  private buyWarmupRemainingSec(symbol: string, nowTs: number): number {
     if (this.sessionStartTs <= 0) return 0; // never saw a fresh open (e.g. started mid-session)
     const elapsed = nowTs - this.sessionStartTs;
-    return elapsed >= MARKET_OPEN_WAIT_SEC ? 0 : MARKET_OPEN_WAIT_SEC - elapsed;
+    if (elapsed >= MARKET_OPEN_WAIT_SEC) return 0;
+    // No wait is demanded once 30 minutes of TODAY's history exists --
+    // on the provider's clock (cached bars) or our own tape, whichever
+    // proves it first. The history, not the stopwatch, is what the
+    // warmup was waiting for.
+    const bars = this.levelBarsCache.get(symbol)?.bars ?? [];
+    const dayStart = Math.floor(nowTs / 86400) * 86400;
+    const sessionBars = bars.filter((b) => b.t >= dayStart && b.t <= nowTs);
+    if (sessionBars.length > 0 && sessionBars[sessionBars.length - 1].t - sessionBars[0].t >= 1800.0) return 0;
+    const state = this.symbolStates.get(symbol);
+    const tape = state?.priceHistory ?? [];
+    if (tape.length > 0 && nowTs - tape[0][0] >= 1800.0) return 0;
+    return MARKET_OPEN_WAIT_SEC - elapsed;
   }
 
   // Spike-swing expectation for the proportion gate, recomputed at
   // most once a minute per symbol from the previous day's cached bars
-  // and the symbol's live tick tape.
+  // and the symbol's live tick tape. The recent side uses the last 25
+  // minutes once the market has been open 30+ minutes; before that it
+  // uses the whole session so far (the window grows with the session
+  // until it caps at 25 minutes).
   private spikeAvgFor(symbol: string, nowTs: number): SwingAverageStats | null {
     const last = this.lastSpikeStatsTs.get(symbol) ?? 0;
     if (nowTs - last >= 60.0 || !this.spikeStatsCache.has(symbol)) {
@@ -218,7 +238,9 @@ export class AccountEngine {
       const prevDayBars = this.levelBarsCache.get(symbol)?.bars ?? [];
       const state = this.symbolStates.get(symbol);
       const ticks = state ? state.priceHistory : [];
-      this.spikeStatsCache.set(symbol, prevDayBars.length > 0 ? swingAverageStats(prevDayBars, ticks, nowTs) : null);
+      const sessionElapsed = this.sessionStartTs > 0 ? nowTs - this.sessionStartTs : Infinity;
+      const window = Math.min(SPIKE_RECENT_WINDOW_SEC, sessionElapsed);
+      this.spikeStatsCache.set(symbol, prevDayBars.length > 0 ? swingAverageStats(prevDayBars, ticks, nowTs, window) : null);
     }
     return this.spikeStatsCache.get(symbol) ?? null;
   }
@@ -608,6 +630,57 @@ export class AccountEngine {
     }
   }
 
+  // Ticker culling: every 10 minutes, trim the lowest-ranked watched
+  // stocks -- negative sentiment AND a 20-week downtrend AND a losing
+  // week -- worst first, at most CULL_MAX_PER_CYCLE per pass, never
+  // below CULL_MIN_WATCHLIST watched. Anything with money or user
+  // intent on it (positions, resting orders, user-pinned symbols) is
+  // immune. Discovery keeps the list full; culling keeps it clean.
+  async cullTickers(nowTs: number): Promise<void> {
+    if (nowTs - this.lastCullTs < CULL_EVERY_SEC) return;
+    this.lastCullTs = nowTs;
+    const watched = [...this.openSymbols];
+    if (watched.length <= CULL_MIN_WATCHLIST) return;
+    const candidates: CullCandidate[] = [];
+    for (const symbol of watched) {
+      // Immune: money or user intent on the line.
+      if (this.isPrioritySymbol(symbol)) continue;
+      const state = this.symbolStates.get(symbol);
+      if (!state) continue;
+      // Week % from the cached 5-day bars (no new network calls).
+      const bars = this.levelBarsCache.get(symbol)?.bars ?? [];
+      const closes = bars.map((b) => b.c).filter((c) => c > 0);
+      const weekPct = closes.length >= 10 && closes[0] !== 0 ? ((closes[closes.length - 1] - closes[0]) / closes[0]) * 100.0 : 0.0;
+      // The 20-week % was stored at trend-refresh time.
+      const twentyWeekPct = state.weeklyTrendPct ?? 0;
+      // Cull on EITHER test:
+      //  - a 20-week drop of -10% or worse (e.g. TER), or
+      //  - a down 20-week trend WITH a negative week
+      const deepWeeklyDrop = twentyWeekPct <= -10.0;
+      const downTrendWithLoss = state.weeklyTrend === "down" && weekPct < 0;
+      if (deepWeeklyDrop || downTrendWithLoss) {
+        candidates.push({
+          symbol,
+          sentiment: state.sentiment.score + (state.sentiment.bounce ?? 0) + (state.sentiment.trend ?? 0),
+          weeklyTrend: state.weeklyTrend,
+          weekPct,
+          twentyWeekPct,
+        });
+      }
+    }
+    // Worst first: the deepest 20-week drop leads.
+    candidates.sort((a, b) => a.twentyWeekPct - b.twentyWeekPct);
+    const victims = candidates.slice(0, Math.min(CULL_MAX_PER_CYCLE, watched.length - CULL_MIN_WATCHLIST));
+    for (const v of victims) {
+      this.config.log(
+        `CULL: closing ${v.symbol} -- 20wk ${v.twentyWeekPct >= 0 ? "+" : ""}${v.twentyWeekPct.toFixed(1)}%, week ${v.weekPct >= 0 ? "+" : ""}${v.weekPct.toFixed(1)}%, sentiment ${v.sentiment.toFixed(1)} (low-ranked watched stock)`
+      );
+      this.closeSymbol(v.symbol);
+    }
+  }
+
+  private lastCullTs = 0;
+
   closeSymbol(symbol: string): void {
     if ((this.broker.account.positions[symbol]?.shares ?? 0) !== 0) {
       this.config.log(`cannot remove ${symbol} while holding shares of it`);
@@ -900,7 +973,7 @@ export class AccountEngine {
       flatTrendBars,
       weeklyTrend: state.weeklyTrend,
       openPositionCount: this.openPositionCount(symbol),
-      buyWarmupRemainingSec: this.buyWarmupRemainingSec(nowTs),
+      buyWarmupRemainingSec: this.buyWarmupRemainingSec(symbol, nowTs),
       spikeAvg: this.spikeAvgFor(symbol, nowTs),
       log: (msg) => this.logOnChange(symbol, msg),
     };
@@ -931,6 +1004,11 @@ export class AccountEngine {
       // low/high both show up as repeatable levels.
       const bars = await this.config.market.historyBars(symbol, "5d", "5m");
       this.levelBarsCache.set(symbol, { bars, fetchedTs: nowTs });
+      // Seed the live tape from the bars' session so swing stats are
+      // warm immediately -- a freshly opened (or rotating-thin) symbol
+      // would otherwise log "not enough swing history" for many
+      // minutes while its own tape fills.
+      backfillTapeFromBars(state, bars, nowTs);
       state.sentiment.bounce = levelRepeatBonus(levelRepeatStats(bars));
       state.sentiment.trend = trendSentimentScore(bars, state.weeklyTrend);
       await this.trainSwingCapture(symbol, nowTs);
@@ -1048,4 +1126,20 @@ export class AccountEngine {
     this.lastVolatileDiscoverTs = nowTs;
     await maybeDiscoverVolatile(this.discoveryDeps(nowTs));
   }
+}
+
+// Seeds a symbol's live tape from its cached 5-day/5-minute bars:
+// the session's bars (today, UTC day) become priceHistory samples.
+// This is what kills the "not enough swing history" dead zone -- a
+// symbol opened mid-session starts with a mature tape instead of
+// waiting many minutes of rotation to accumulate 5 samples.
+function backfillTapeFromBars(state: SymbolState, bars: Bar[], nowTs: number): void {
+  if (state.priceHistory.length >= 5) return; // tape already live
+  const dayStart = Math.floor(nowTs / 86400) * 86400;
+  const session = bars.filter((b) => b.t >= dayStart && b.t <= nowTs && b.c > 0);
+  if (session.length < 5) return;
+  for (const b of session) {
+    state.priceHistory.push([b.t, b.c]);
+  }
+  state.priceHistory.sort((a, b) => a[0] - b[0]);
 }

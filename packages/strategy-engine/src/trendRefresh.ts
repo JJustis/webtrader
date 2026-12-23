@@ -30,6 +30,7 @@ export async function maybeRefreshWeeklyTrend(
   const overallPct = closes[0] !== 0 ? ((closes[closes.length - 1] - closes[0]) / closes[0]) * 100.0 : 0.0;
   state.weeklyTrend = trend;
   state.weeklyTrendTs = nowTs;
+  state.weeklyTrendPct = overallPct;
   log(`WEEKLY ${symbol}: ${closes.length}wk trend ${trend} (${overallPct >= 0 ? "+" : ""}${overallPct.toFixed(1)}% over the period)`);
 }
 

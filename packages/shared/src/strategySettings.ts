@@ -4,6 +4,11 @@
 // -- see autotrader_bot.h for the full reasoning behind each knob.
 export interface StrategySettings {
   enabled: boolean;
+  // Hyper-trade mode (web-port addition): buy at market on each spike
+  // low and rest a sell for the next spike high immediately -- no
+  // minimum hold between pairs, quarter-length cooldowns. Trades the
+  // same gates; only the pace changes. Default off.
+  hyper_trade: boolean;
   trade_dollars: number;
   take_profit_pct: number;
   max_positions: number;
@@ -50,6 +55,7 @@ export interface StrategySettings {
 export function defaultStrategySettings(): StrategySettings {
   return {
     enabled: false,
+    hyper_trade: false,
     trade_dollars: 1000.0,
     take_profit_pct: 3.0,
     max_positions: 5,
@@ -158,7 +164,7 @@ export function validateSettingsPatch(patch: unknown): string | null {
   const entries = Object.entries(patch);
   if (entries.length === 0) return "no settings given";
   for (const [key, value] of entries) {
-    if (key === "enabled" || key === "auto_discover") {
+    if (key === "enabled" || key === "auto_discover" || key === "hyper_trade") {
       if (typeof value !== "boolean") return `${key} must be true or false`;
       continue;
     }

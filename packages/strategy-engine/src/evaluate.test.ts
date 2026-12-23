@@ -362,13 +362,22 @@ describe("evaluate() -- market-open warmup and spike-swing proportion", () => {
     expect(logs.some((m) => m.includes("warmup"))).toBe(true);
   });
 
-  it("refuses buys while swings are out of proportion with the expectation", () => {
-    const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
-    warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
+  it("refuses buys while swings are out of proportion and the price is mid-range", () => {
+    const deps = makeDeps({ livePrice: 98, nowTs: 2000 });
+    warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs); // window low 95
     deps.spikeAvg = { prevDayAvgPct: 10, recentAvgPct: 0.2, expectedPct: 7.06, inProportion: false, prevDaySwings: 3 };
     const acted = evaluate(deps);
     expect(acted).toBe(false);
     expect(deps.broker.account.orders.length).toBe(0);
+  });
+
+  it("waives the proportion gate at the spike-down: the fresh window low always gets bought", () => {
+    const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
+    warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs); // live price AT the window low
+    deps.spikeAvg = { prevDayAvgPct: 10, recentAvgPct: 0.2, expectedPct: 7.06, inProportion: false, prevDaySwings: 3 };
+    const acted = evaluate(deps);
+    expect(acted).toBe(true);
+    expect(deps.broker.account.orders.some((o) => o.side === "BUY")).toBe(true);
   });
 
   it("buys when swings are in proportion and every other gate passes", () => {
@@ -378,5 +387,57 @@ describe("evaluate() -- market-open warmup and spike-swing proportion", () => {
     const acted = evaluate(deps);
     expect(acted).toBe(true);
     expect(deps.broker.account.orders.some((o) => o.side === "BUY")).toBe(true);
+  });
+});
+
+describe("evaluate() -- hyper_trade mode", () => {
+  function dipDeps(hyper: boolean) {
+    const deps = makeDeps({ livePrice: 95, nowTs: 2000 });
+    deps.settings.hyper_trade = hyper;
+    warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
+    return deps;
+  }
+
+  it("OFF: buys rest a lowball limit as always", () => {
+    const deps = dipDeps(false);
+    expect(evaluate(deps)).toBe(true);
+    const buy = deps.broker.account.orders.find((o) => o.side === "BUY")!;
+    expect(buy.note).toContain("lowball");
+    expect(buy.limit_price).toBeGreaterThan(0);
+  });
+
+  it("ON: buys at market the moment the low is seen", () => {
+    const deps = dipDeps(true);
+    expect(evaluate(deps)).toBe(true);
+    const buy = deps.broker.account.orders.find((o) => o.side === "BUY")!;
+    expect(buy.note).toContain("hyper buy");
+    expect(buy.limit_price).toBe(0); // MKT marker
+  });
+
+  it("ON: a just-bought position immediately gets a sell for the next spike (no min hold)", () => {
+    const deps = dipDeps(true);
+    expect(evaluate(deps)).toBe(true);
+    // The market buy fills on the next broker process cycle.
+    deps.nowTs += 1;
+    deps.livePrice = 95.4; // slightly above cost, below profit target
+    deps.broker.process(deps.symbol, deps.livePrice, deps.nowTs);
+    expect(deps.broker.position(deps.symbol).shares).toBeGreaterThan(0);
+    warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
+    deps.state.openTradeTs = deps.nowTs - 1;
+    evaluate(deps);
+    const sells = deps.broker.account.orders.filter((o) => o.side === "SELL");
+    expect(sells.some((o) => o.note.includes("highball"))).toBe(true); // resting sell for the next spike
+  });
+
+  it("OFF: the same young position waits out the minimum hold", () => {
+    const deps = dipDeps(false);
+    expect(evaluate(deps)).toBe(true);
+    deps.nowTs += 1;
+    deps.livePrice = 95.4;
+    warmUpSwingHistory(deps, [105, 102, 100, 98, 95], deps.nowTs);
+    deps.state.openTradeTs = deps.nowTs - 1;
+    evaluate(deps);
+    const sells = deps.broker.account.orders.filter((o) => o.side === "SELL" && o.note.includes("highball"));
+    expect(sells.length).toBe(0); // min hold still applies without the toggle
   });
 });

@@ -13,13 +13,21 @@ export const MIN_SWING_SAMPLES = 5;
 export const SWING_REFRESH_SEC = 60.0; // cadence for cachedSwingSnapshot's recompute
 export const SWING_WINDOW_SEC_DEFAULT = 300.0; // matches StrategySettings.swing_window_sec default
 
+// The tape is kept long enough to serve the longest live-window user:
+// the spike-average's 25-minute recent side (SPIKE_RECENT_WINDOW_SEC)
+// plus headroom, whichever is longer -- so "the last 25 minutes" truly
+// means 25 minutes of live cache, not just the 5-minute swing window.
+export const TAPE_RETENTION_SEC = 1800.0; // 30 minutes of live cache
+
 export function recordPrice(state: SymbolState, price: number, nowTs: number, swingWindowSec: number, sourceTs = 0.0): void {
   if (sourceTs > 0.0) {
     if (sourceTs <= state.lastRecordedSourceTs) return;
     state.lastRecordedSourceTs = sourceTs;
   }
   state.priceHistory.push([nowTs, price]);
-  const cutoff = nowTs - swingWindowSec - 30;
+  // Keep everything the swing window needs AND everything the 25-minute
+  // spike-average needs -- the larger of the two cutoffs wins.
+  const cutoff = nowTs - Math.max(swingWindowSec + 30, TAPE_RETENTION_SEC);
   while (state.priceHistory.length > 0 && state.priceHistory[0][0] < cutoff) {
     state.priceHistory.shift();
   }

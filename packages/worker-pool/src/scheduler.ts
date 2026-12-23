@@ -1,5 +1,7 @@
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { join, dirname } from "node:path";
 import { Bar, ManualOverrideEntry, NewsItem, OrderSide, StrategySettings } from "@cpptrader/shared";
 import { EngineState, StrategyVariant } from "./accountEngine.js";
 import { MarketDetailKind, WorkerInboundMessage, WorkerOutboundMessage, SnapshotMessage, BacktestResultMessage } from "./protocol.js";
@@ -84,6 +86,28 @@ export class Scheduler {
   private detailCache = new Map<string, { ts: number; data: MarketDetailData }>();
   private static readonly MAX_LOG_LINES = 200;
   private static readonly DETAIL_TIMEOUT_MS = 25000;
+
+  // Every engine line also lands in a per-account daily log file under
+  // <repo>/logs/ -- the dashboard log panel only keeps 200 lines in
+  // memory, so the files are the durable record for diagnosing why the
+  // bot is or isn't trading. One file per account per UTC day; failures
+  // to write are swallowed (logging must never take trading down).
+  private static logDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "logs");
+  private static logDay = "";
+
+  static writeLogFile(accountId: string, line: string): void {
+    try {
+      const day = new Date().toISOString().slice(0, 10);
+      if (day !== Scheduler.logDay) {
+        Scheduler.logDay = day;
+        mkdirSync(Scheduler.logDir, { recursive: true });
+      }
+      const ts = new Date().toLocaleTimeString("en-GB", { hour12: false });
+      appendFileSync(join(Scheduler.logDir, `account-${accountId}-${day}.log`), `${ts} ${line}\n`);
+    } catch {
+      // never let logging break trading
+    }
+  }
   private static readonly CACHE_TTL_MS: Record<MarketDetailKind, number> = {
     "1d": 120_000,
     "1w": 300_000,
@@ -107,6 +131,7 @@ export class Scheduler {
     if (this.workers.has(opts.accountId)) {
       throw new Error(`Account ${opts.accountId} is already running`);
     }
+    Scheduler.writeLogFile(opts.accountId, `=== account started (${opts.variant}) ===`);
 
     const worker = new Worker(this.workerScriptPath);
     const managed: ManagedWorker = {
@@ -198,14 +223,18 @@ export class Scheduler {
       case "log":
         managed.logs.unshift(msg.message);
         this.trimLogs(managed);
+        Scheduler.writeLogFile(accountId, msg.message);
         break;
       case "snapshot":
         managed.lastSnapshot = msg;
         break;
-      case "error":
-        managed.logs.unshift(`ERROR: ${msg.message}`);
+      case "error": {
+        const text = `ERROR: ${msg.message}`;
+        managed.logs.unshift(text);
         this.trimLogs(managed);
+        Scheduler.writeLogFile(accountId, text);
         break;
+      }
       case "state":
         managed.onState?.(msg.state);
         break;

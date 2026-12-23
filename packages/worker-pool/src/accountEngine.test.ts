@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { defaultStrategySettings, newQuote } from "@cpptrader/shared";
 import { MarketDataPort } from "@cpptrader/strategy-engine";
 import { AlpacaAdapter, AlpacaApiError, AlpacaNoSharesError } from "@cpptrader/broker-adapter";
-import { AccountEngine, EngineState } from "./accountEngine.js";
+import { AccountEngine, EngineState, MAX_WATCHED_SYMBOLS } from "./accountEngine.js";
 
 // Drives the real engine (broker, strategy, risk) with a price feed the
 // test controls. The market is "open" when the last trade time is recent.
@@ -126,12 +126,12 @@ describe("AccountEngine end to end", () => {
 
   it("user-added symbols make room at the watchlist cap; discovery picks do not", () => {
     const { engine } = setup();
-    for (let i = 0; i < 300; i++) engine.openSymbol(`S${i}`); // discovery-style adds fill the cap
+    for (let i = 0; i < MAX_WATCHED_SYMBOLS; i++) engine.openSymbol(`S${i}`); // discovery-style adds fill the cap
     engine.openSymbol("MINE"); // discovery-style add at cap -> refused
     expect(engine.listOpenSymbols()).not.toContain("MINE");
     engine.openSymbol("MINE", true); // user's own pick -> evicts a discovery pick
     expect(engine.listOpenSymbols()).toContain("MINE");
-    expect(engine.listOpenSymbols().length).toBe(300);
+    expect(engine.listOpenSymbols().length).toBe(MAX_WATCHED_SYMBOLS);
   });
 
   it("priority symbols are exactly those with money or user intent on the line", () => {

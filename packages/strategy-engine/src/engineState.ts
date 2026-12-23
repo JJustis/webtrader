@@ -49,6 +49,9 @@ export interface SymbolState {
   flatTrend: FlatTrendInfo;
   weeklyTrend: "" | "up" | "down" | "flat";
   weeklyTrendTs: number;
+  /** % change over the 20-week window, stored at trend-refresh time
+   *  (feeds the ticker cull's deep-drop test without extra fetches). */
+  weeklyTrendPct?: number;
   yearlyTrend: "" | "up" | "down" | "flat";
   yearlyTrendTs: number;
   yearlyHadBigDip: boolean;
@@ -69,6 +72,7 @@ export function newSymbolState(): SymbolState {
     flatTrend: { computed: false, isFlat: false, recurringHigh: 0, computedTs: 0 },
     weeklyTrend: "",
     weeklyTrendTs: 0,
+    weeklyTrendPct: 0,
     yearlyTrend: "",
     yearlyTrendTs: 0,
     yearlyHadBigDip: false,

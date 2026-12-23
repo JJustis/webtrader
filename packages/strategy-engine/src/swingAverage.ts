@@ -14,7 +14,7 @@ import { idealSwingTrades } from "./backtest.js";
 // "swing" means the same thing everywhere: a real trough->peak move,
 // with penny-level noise folded away.
 
-export const PROPORTION_TOL_PCT = 0.10; // +/- 10% of the expected swing
+export const PROPORTION_TOL_PCT = 10.0; // +/- 10 percentage POINTS of swing size
 export const SPIKE_RECENT_WINDOW_SEC = 1500.0; // the most recent 25 minutes
 // Previous day's swings drive the expectation most; the live 25-minute
 // tape adapts it to today's volatility.
@@ -47,9 +47,11 @@ function averageUpLegPct(bars: Bar[]): { avgPct: number; count: number } {
 
 /**
  * Builds the spike-swing expectation from the previous day's bars
- * (start to finish) and the live tick tape of the last 25 minutes.
- * Returns null while either side lacks a complete swing -- not enough
- * history to make an educated guess yet.
+ * (start to finish) and the live tick tape. The recent side uses the
+ * LAST `recentWindowSec` of tape -- so once the market has been open
+ * 30+ minutes, that window (25 min by default) is entirely today's
+ * trading; earlier in the session it simply sees whatever the tape
+ * holds, and returns null until a complete swing exists.
  */
 export function swingAverageStats(
   prevDayBars: Bar[],
@@ -72,7 +74,11 @@ export function swingAverageStats(
 
   const expectedPct = PREV_DAY_WEIGHT * prev.avgPct + RECENT_WEIGHT * recent.avgPct;
   if (!(expectedPct > 0)) return null;
-  const tolerance = expectedPct * PROPORTION_TOL_PCT;
+  // The band is +/- 10 percentage POINTS of swing size -- a stock
+  // swinging 0.3% against an expected 0.4% is well within bounds; only
+  // a wild mismatch (recent swings several points off the expectation)
+  // reads as out of character.
+  const tolerance = PROPORTION_TOL_PCT;
   return {
     prevDayAvgPct: prev.avgPct,
     recentAvgPct: recent.avgPct,

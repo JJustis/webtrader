@@ -14,6 +14,9 @@ export const CULL_EVERY_SEC = 600.0; // one pass every 10 minutes
 export const CULL_WEEK_DROP_PCT = -25.0;
 // -10% or worse over 20 weeks: culled when the passed week is down too.
 export const CULL_MODERATE_DROP_PCT = -10.0;
+// -40% or worse over 20 weeks: culled IMMEDIATELY when first reported
+// (no 10-minute wait, no watchlist floor) -- a deep wreck is dead money.
+export const CULL_DEEP_DROP_PCT = -40.0;
 
 export function shouldCull(sentiment: number, weeklyTrend: string, weekPct: number): boolean {
   return sentiment < 0 && weeklyTrend === "down" && weekPct < 0;
@@ -49,6 +52,7 @@ export function cullCandidates(input: Array<CullCandidate>): CullCandidate[] {
   return input
     .filter(
       (c) =>
+        c.twentyWeekPct <= CULL_DEEP_DROP_PCT || // -40%+: culled immediately, depth alone
         c.twentyWeekPct <= CULL_WEEK_DROP_PCT || // -25%+: depth alone
         (c.twentyWeekPct <= CULL_MODERATE_DROP_PCT && c.weekPct < 0) || // -10%+ and the week is down too
         (c.weeklyTrend === "down" && c.weekPct < 0)

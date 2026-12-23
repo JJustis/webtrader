@@ -65,8 +65,10 @@ export function averageSwingPctFromCloses(closes: number[]): number {
  * the DAY -- open to current, its real lows and highs -- is what we
  * weight the most. The previous day's swings back it up while today's
  * session is young, and the last 25 minutes of live tape adapts it to
- * right now. Returns null while no complete swing exists on either
- * side -- not enough history to make an educated guess yet.
+ * right now. The tape is OPTIONAL: if the recent 25 minutes had no
+ * complete swing but the day's (or yesterday's) history did, we learn
+ * from that history alone. Returns null only when NO complete swing
+ * exists anywhere -- not enough history to make an educated guess.
  */
 export function swingAverageStats(
   dayBars: Bar[], // today's session, open -> now
@@ -93,10 +95,16 @@ export function swingAverageStats(
     .filter(([ts]) => ts >= nowTs - recentWindowSec)
     .map(([ts, price]) => ({ t: ts, o: price, h: price, l: price, c: price, v: 0 }));
   const recent = averageUpLegPct(recentBars);
-  if (recent.count === 0) return null;
+  if (recent.count === 0 && !useDay) return null;
 
   const basePct = useDay ? day.avgPct : prev.avgPct;
-  const expectedPct = PREV_DAY_WEIGHT * basePct + RECENT_WEIGHT * recent.avgPct;
+  // Recent tape present: blend it in (it adapts the expectation to
+  // right now). Tape quiet: the day's own swing average IS the
+  // expectation, and the proportion check passes by default.
+  const expectedPct =
+    recent.count > 0
+      ? PREV_DAY_WEIGHT * basePct + RECENT_WEIGHT * recent.avgPct
+      : basePct;
   if (!(expectedPct > 0)) return null;
   // The band is +/- 10 percentage POINTS of swing size -- a stock
   // swinging 0.3% against an expected 0.4% is well within bounds; only
@@ -106,9 +114,9 @@ export function swingAverageStats(
   return {
     dayAvgPct: day.avgPct,
     prevDayAvgPct: prev.avgPct,
-    recentAvgPct: recent.avgPct,
+    recentAvgPct: recent.count > 0 ? recent.avgPct : basePct,
     expectedPct,
-    inProportion: Math.abs(recent.avgPct - expectedPct) <= tolerance,
+    inProportion: recent.count === 0 || Math.abs(recent.avgPct - expectedPct) <= tolerance,
     prevDaySwings: base.count,
   };
 }

@@ -19,6 +19,7 @@ import {
   newSymbolState,
   replayDayTrades,
   scoreHeadlines,
+  CULL_DEEP_DROP_PCT,
   CULL_EVERY_SEC,
   CULL_MAX_PER_CYCLE,
   CULL_MIN_WATCHLIST,
@@ -972,6 +973,16 @@ export class AccountEngine {
 
     const flatTrendBars = await this.getFlatTrendBarsIfDue(symbol, nowTs);
     await maybeRefreshWeeklyTrend(state, symbol, this.config.market, nowTs, this.config.log);
+    // Deep wreck, reported now: -40% or worse over the 20 weeks means
+    // dead money -- cull IMMEDIATELY (no 10-minute wait, no watchlist
+    // floor), the moment the verbose trend report shows it.
+    if ((state.weeklyTrendPct ?? 0) <= CULL_DEEP_DROP_PCT && !this.isPrioritySymbol(symbol)) {
+      this.config.log(
+        `${symbol} culled for profit losses over the 20 week period and week (${state.weeklyTrendPct?.toFixed(1)}% over the 20 weeks)`
+      );
+      this.closeSymbol(symbol);
+      return false;
+    }
     await this.researchIfDue(state, symbol, nowTs);
 
     const deps: EvaluateDeps = {

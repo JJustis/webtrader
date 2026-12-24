@@ -3,6 +3,7 @@ import { LoginForm } from "./components/LoginForm";
 import { Dashboard, Summary } from "./components/Dashboard";
 import { AccountControls, AlpacaKeys } from "./components/AccountControls";
 import { SymbolTab } from "./components/SymbolTab";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Leaderboard } from "./components/Leaderboard";
 import { AccountSnapshot } from "./types";
 
@@ -389,34 +390,44 @@ export function App() {
           </div>
         )}
         {snapshot && activeTab !== "dashboard" && (
-          <SymbolTab
-            key={`${selectedId}:${activeTab}`}
-            accountId={selectedId!}
-            symbol={activeTab}
-            snapshot={snapshot}
-            authedFetch={authedFetch}
-            onError={setError}
-          />
+          <ErrorBoundary label={`Stock tab ${activeTab}`} key={`eb-${selectedId}:${activeTab}`}>
+            <SymbolTab
+              key={`${selectedId}:${activeTab}`}
+              accountId={selectedId!}
+              symbol={activeTab}
+              snapshot={snapshot}
+              authedFetch={authedFetch}
+              onError={setError}
+            />
+          </ErrorBoundary>
         )}
         {(activeTab === "dashboard" || !snapshot) && (
           <>
-            {snapshot && <Summary snapshot={snapshot} startingCash={selected?.startingCash} />}
+            {snapshot && (
+              <ErrorBoundary label="Account summary">
+                <Summary snapshot={snapshot} startingCash={selected?.startingCash} />
+              </ErrorBoundary>
+            )}
             {selected && !selectedRunning && (
               <div className="card">
                 <p className="hint">This account is stopped. Press Start to see its prices, positions and charts.</p>
               </div>
             )}
             {selectedId && (
-              <AccountControls key={selectedId} accountId={selectedId} snapshot={snapshot} authedFetch={authedFetch} onError={setError} />
+              <ErrorBoundary label="Account controls">
+                <AccountControls key={selectedId} accountId={selectedId} snapshot={snapshot} authedFetch={authedFetch} onError={setError} />
+              </ErrorBoundary>
             )}
             {snapshot && (
-              <Dashboard
-                snapshot={snapshot}
-                onSelectSymbol={setActiveTab}
-                authedFetch={authedFetch}
-                onError={setError}
-                accountId={selectedId!}
-              />
+              <ErrorBoundary label="Dashboard" key={`eb-dash-${selectedId}`}>
+                <Dashboard
+                  snapshot={snapshot}
+                  onSelectSymbol={setActiveTab}
+                  authedFetch={authedFetch}
+                  onError={setError}
+                  accountId={selectedId!}
+                />
+              </ErrorBoundary>
             )}
           </>
         )}

@@ -52,17 +52,20 @@ export class AccountRepository {
       cash: row.cash,
       startingCash: row.starting_cash,
     };
-    // Seed default strategy settings for this new account -- matches
-    // the desktop app's AutoTraderBot field defaults exactly (see
-    // @cpptrader/shared's defaultStrategySettings()).
+    // Seed default strategy settings for this new account. The column
+    // list is built FROM defaultStrategySettings()'s own keys so the
+    // two can never drift apart again -- a hand-written column list
+    // fell behind as settings were added (stop_loss_dollars,
+    // hyper_trade) and the mismatched parameter count made every
+    // account creation fail to seed its settings row silently (reads
+    // then returned defaults and saves updated nothing).
+    const defaults = defaultStrategySettings();
+    const settingKeys = Object.keys(defaults) as Array<keyof StrategySettings>;
+    const cols = ["account_id", ...settingKeys];
+    const placeholders = cols.map((_, i) => `$${i + 1}`).join(", ");
     await this.pool.query(
-      `INSERT INTO strategy_settings (account_id, enabled, trade_dollars, take_profit_pct, max_positions,
-        cooldown_sec, research_sec, auto_discover, discover_sec, discover_min_sentiment, discover_volatile_sec,
-        discover_min_volatility_pct, discover_min_rise_pct, discovery_boost, diversifier_boost, swing_window_sec, aggressiveness, profit_lock_dollars,
-        aged_profit_take_dollars, downtrend_sell_rise_pct, min_loss_exit_age_sec, panic_loss_pct, panic_loss_dollars,
-        fast_drop_dollars, fast_drop_window_sec, trend_reversal_dollars, trend_reversal_pct, trend_reversal_arm_dollars)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)`,
-      [account.id, ...Object.values(defaultStrategySettings())]
+      `INSERT INTO strategy_settings (${cols.join(", ")}) VALUES (${placeholders})`,
+      [account.id, ...settingKeys.map((k) => defaults[k])]
     );
     return account;
   }
@@ -171,6 +174,27 @@ export class AccountRepository {
   }
 
   async getSettings(accountId: string): Promise<StrategySettings> {
+    // Seed-on-read: an account whose settings row is missing (created
+    // before a settings column existed, or a failed seed INSERT) gets
+    // defaults written now -- otherwise every UPDATE matches no rows
+    // and every save silently vanishes while reads snap back to
+    // defaults, which reads as 'settings won't change / toggles turn
+    // themselves off'.
+    const seed = await this.pool.query(
+      `INSERT INTO strategy_settings (account_id) VALUES ($1) ON CONFLICT (account_id) DO NOTHING`,
+      [accountId]
+    );
+    if (seed.rowCount && seed.rowCount > 0) {
+      await this.pool.query(
+        `UPDATE strategy_settings SET ${
+          Object.entries(defaultStrategySettings())
+            .filter(([k]) => k !== "enabled")
+            .map(([k, v]) => `${k} = ${typeof v === "boolean" ? v : Number(v)}`)
+            .join(", ")
+        } WHERE account_id = $1`,
+        [accountId]
+      );
+    }
     const result = await this.pool.query(
       `SELECT enabled, trade_dollars, take_profit_pct, max_positions, cooldown_sec, research_sec, auto_discover,
         discover_sec, discover_min_sentiment, discover_volatile_sec, discover_min_volatility_pct,

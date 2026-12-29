@@ -1071,30 +1071,35 @@ export class AccountEngine {
     // is a badie: culled so the bot never re-trades it (the user can
     // still pin it by hand). Deliberately NOT priority-immune --
     // repeated losses with money on the line are exactly the demotion.
-    if (!this.userSymbols.has(symbol) && (this.lifetimePnl.get(symbol) ?? 0) <= -15.0) {
+    if (
+      !this.userSymbols.has(symbol) &&
+      (this.lifetimePnl.get(symbol) ?? 0) <= -15.0 &&
+      (this.broker.account.positions[symbol]?.shares ?? 0) === 0
+    ) {
       this.config.log(`${symbol} culled: lifetime trade losses hit $${(this.lifetimePnl.get(symbol) ?? 0).toFixed(2)} -- a badie gets no re-trades`);
       this.closeSymbol(symbol);
       return false;
     }
-    // The end-of-day loser combo: the past 24 hours lost or flat, the
-    // 20-week trend down, and the session nearing its close. That
-    // stock has shown it cannot rally all day and carries a weekly
-    // downtrend into the bell -- culled from the tradeable list
-    // (user pins and money-on-the-line symbols are immune).
-    const dayTrendFlatOrDown = (state.sentiment.trend ?? 0) <= 0;
-    if (
-      dayTrendFlatOrDown &&
-      state.weeklyTrend === "down" &&
-      this.sessionStartTs > 0 &&
-      nowTs - this.sessionStartTs > 5.5 * 3600 &&
-      !this.userSymbols.has(symbol) &&
-      !this.isPrioritySymbol(symbol)
-    ) {
-      this.config.log(
-        `${symbol} culled: 24h flat-or-down + 20wk downtrend + nearing the end of the day -- the loser combo`
-      );
-      this.closeSymbol(symbol);
-      return false;
+    // The last-4-hours rule: if the stock's own trading history over
+    // its final 4 hours is trending DOWN, do not trade it. Measured
+    // from the day's bars (open -> now): the first close vs the last
+    // close inside the trailing 4-hour window. A stock sliding into
+    // the close is not a trade, whatever the weekly chart says.
+    const barsForTrend = this.levelBarsCache.get(symbol)?.bars ?? [];
+    if (barsForTrend.length >= 2) {
+      const windowStart = nowTs - 4 * 3600;
+      const window = barsForTrend.filter((b) => b.t >= windowStart && b.t <= nowTs && b.c > 0);
+      if (window.length >= 2) {
+        const first = window[0].c;
+        const lastC = window[window.length - 1].c;
+        const fourHourPct = first > 0 ? ((lastC - first) / first) * 100.0 : 0.0;
+        // Entries only: a position already held must still get its
+        // exits evaluated (profit lock, stops, spike sells).
+        if (fourHourPct < 0 && !this.userSymbols.has(symbol) && !this.isPrioritySymbol(symbol)) {
+          this.logOnChange(symbol, `no trades: trend is down over the last 4 hours (${fourHourPct.toFixed(2)}%)`);
+          return false;
+        }
+      }
     }
     await this.researchIfDue(state, symbol, nowTs);
 

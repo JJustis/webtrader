@@ -527,8 +527,13 @@ export class AccountEngine {
         // A profitable completed trade earns the ticker +1 sentiment:
         // it has paid this account before, so it grades higher. A loss
         // demotes it one point the other way -- bad payers trade less.
+        // A stock already down (or flat-negative) over the past 24
+        // hours that then loses MORE than $1.00 on a trade is docked
+        // triple: fighting a falling day's trend and paying for the
+        // privilege is the worst kind of trade.
+        const dayTrendNegative = (s.sentiment.trend ?? 0) < 0;
         if (pnl > 0) s.sentiment.tradeWins = (s.sentiment.tradeWins ?? 0) + 1;
-        else if (pnl < 0) s.sentiment.tradeLosses = (s.sentiment.tradeLosses ?? 0) - 1;
+        else if (pnl < 0) s.sentiment.tradeLosses = (s.sentiment.tradeLosses ?? 0) - (dayTrendNegative && pnl <= -1.0 ? 3 : 1);
       }
     } else {
       this.tradePnl.set(order.symbol, pnl);
@@ -1068,6 +1073,26 @@ export class AccountEngine {
     // repeated losses with money on the line are exactly the demotion.
     if (!this.userSymbols.has(symbol) && (this.lifetimePnl.get(symbol) ?? 0) <= -15.0) {
       this.config.log(`${symbol} culled: lifetime trade losses hit $${(this.lifetimePnl.get(symbol) ?? 0).toFixed(2)} -- a badie gets no re-trades`);
+      this.closeSymbol(symbol);
+      return false;
+    }
+    // The end-of-day loser combo: the past 24 hours lost or flat, the
+    // 20-week trend down, and the session nearing its close. That
+    // stock has shown it cannot rally all day and carries a weekly
+    // downtrend into the bell -- culled from the tradeable list
+    // (user pins and money-on-the-line symbols are immune).
+    const dayTrendFlatOrDown = (state.sentiment.trend ?? 0) <= 0;
+    if (
+      dayTrendFlatOrDown &&
+      state.weeklyTrend === "down" &&
+      this.sessionStartTs > 0 &&
+      nowTs - this.sessionStartTs > 5.5 * 3600 &&
+      !this.userSymbols.has(symbol) &&
+      !this.isPrioritySymbol(symbol)
+    ) {
+      this.config.log(
+        `${symbol} culled: 24h flat-or-down + 20wk downtrend + nearing the end of the day -- the loser combo`
+      );
       this.closeSymbol(symbol);
       return false;
     }

@@ -50,6 +50,10 @@ export interface SentimentCacheEntry {
   daySwing?: number;
   /** +1 for every profitable completed trade with this ticker. */
   tradeWins?: number;
+  /** Negative lifetime realized P&L with this ticker -- subtracted from
+   *  sentiment 1:1, so bad payers trade less and at -$15 total the
+   *  ticker is culled. */
+  tradeLosses?: number;
 }
 
 export interface SymbolState {

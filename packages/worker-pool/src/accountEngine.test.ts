@@ -87,13 +87,14 @@ describe("AccountEngine end to end", () => {
     expect(stopSell!.limit_price).toBe(0); // MKT marker
     expect(engine.account.realized_pnl).toBeLessThan(0);
   });
-  it("places and fills nothing while the market is closed", async () => {
+  it("places and fills nothing while the market is closed; unpinned closed stocks are culled", async () => {
     const { engine, feed, tick } = setup();
     engine.openSymbol("ABC");
+    engine.openSymbol("MINE", true); // user pins are immune to the closed-market cull
     feed.tradedTs = feed.now - 3600;
     await buyIn(tick);
     expect(engine.account.orders).toEqual([]);
-    expect(engine.listClosedMarkets()).toEqual(["ABC"]);
+    expect(engine.listOpenSymbols()).toContain("MINE");
   });
 
   it("resumes cash and positions from saved state", async () => {

@@ -112,7 +112,8 @@ function effectiveSentiment(state: SymbolState): number {
     (state.sentiment.weeklyTrendBonus ?? 0) +
     (state.sentiment.weeklyHistoryBonus ?? 0) +
     (state.sentiment.daySwing ?? 0) +
-    (state.sentiment.tradeWins ?? 0)
+    (state.sentiment.tradeWins ?? 0) +
+    (state.sentiment.tradeLosses ?? 0)
   );
 }
 

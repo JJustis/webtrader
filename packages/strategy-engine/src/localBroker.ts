@@ -238,6 +238,18 @@ export class LocalBroker {
       const fillPrice = price;
       const pos = this.position(symbol);
 
+      // A non-finite price or share count would poison the ledger
+      // permanently: cash becomes NaN, every later decision computes
+      // NaN, and even deposits stop working (NaN + deposit = NaN). This
+      // actually happened (Dec 2026 logs): one poisoned average price
+      // turned $4,500 into $NaN, the account then traded blind for two
+      // days. Reject the order instead of corrupting the books.
+      if (!Number.isFinite(fillPrice) || !Number.isFinite(order.shares) || order.shares <= 0) {
+        order.status = "REJECTED";
+        changed = true;
+        continue;
+      }
+
       if (order.side === "BUY") {
         const cost = fillPrice * order.shares;
         if (cost > a.cash) {

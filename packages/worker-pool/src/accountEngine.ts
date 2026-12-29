@@ -118,7 +118,11 @@ export class AccountEngine {
   private lastPrices = new Map<string, number>();
   private lastQuotes = new Map<string, { price: number; change: number; pct: number; dayLow: number; dayHigh: number; fetchedAt: number; marketTs: number }>();
   private closedMarkets = new Set<string>();
+  /** Tickers Alpaca rejected as nonexistent (FX pairs etc.) -- never mirrored, never locally traded. */
+  private untradeableSymbols = new Set<string>();
   private tradePnl = new Map<string, number>(); // realized P&L of the position currently open
+  /** Lifetime realized P&L per ticker (closed trades only). A ticker that has cost the account $15+ total is culled -- a badie gets no re-trades. */
+  private lifetimePnl = new Map<string, number>();
   private pendingMirrors: PendingMirror[] = [];
   private mirrorRetries: MirrorRetry[] = [];
   private inFlightMirrors = new Set<Promise<void>>();
@@ -260,8 +264,24 @@ export class AccountEngine {
     const mirror = config.mirrorAdapter;
     const mirrorFill = mirror
       ? (symbol: string, side: OrderSide, shares: number) => {
-          const sent: Promise<void> = this.sendMirror(mirror, symbol, side, shares)
-            .catch((e) => this.flagMirror(`${side} ${shares} ${symbol} was not accepted by Alpaca: ${(e as Error).message}`))
+          const sent = this.sendMirror(mirror, symbol, side, shares)
+            .catch((e) => {
+              const msg = (e as Error).message ?? "";
+              // Alpaca HTTP 422 code 42210000: the asset does not exist
+              // on Alpaca (FX pairs, odd OTC tickers). This is PERMANENT
+              // -- the mirror can never work for this ticker. Ban it
+              // (fake-stock blacklist) and close it through the culling
+              // pattern instead of pausing ALL buys for a problem that
+              // only this symbol has: that pause-and-correct cycle once
+              // ran 46 times in a day and ate the account.
+              if (msg.includes("42210000") || msg.includes('not found"') || msg.includes('asset \\"')) {
+                this.untradeableSymbols.add(symbol);
+                this.closeSymbol(symbol);
+                this.config.log(`FAKE STOCK: ${symbol} does not exist on Alpaca (${msg.split("{")[1]?.slice(0, 60) ?? "422"}) -- blacklisted, watchlist slot freed`);
+                return;
+              }
+              this.flagMirror(`${side} ${shares} ${symbol} was not accepted by Alpaca: ${msg}`);
+            })
             .finally(() => this.inFlightMirrors.delete(sent));
           this.inFlightMirrors.add(sent);
         }
@@ -372,9 +392,11 @@ export class AccountEngine {
         return; // Alpaca unreachable -- stay paused, try again next cycle
       }
       if (held >= pos.shares) continue;
-      // Local claims shares Alpaca never held: fix the books.
+      // Local claims shares Alpaca never held: fix the books. Guard the
+      // refund: a poisoned average price once refunded $NaN and turned
+      // the whole cash balance NaN (deposits included).
       const removed = pos.shares - held;
-      const refund = removed * pos.avg_price;
+      const refund = Number.isFinite(removed * pos.avg_price) ? removed * pos.avg_price : 0;
       pos.shares = held;
       if (pos.shares === 0) delete this.broker.account.positions[symbol];
       this.broker.account.cash += refund;
@@ -494,6 +516,7 @@ export class AccountEngine {
     if (order.side !== "SELL") return;
     this.risk.recordRealizedPnl(order.pnl);
     const pnl = (this.tradePnl.get(order.symbol) ?? 0) + order.pnl;
+    this.lifetimePnl.set(order.symbol, (this.lifetimePnl.get(order.symbol) ?? 0) + order.pnl);
     if (this.broker.position(order.symbol).shares === 0) {
       this.tuner.recordTrade(pnl);
       this.tradePnl.delete(order.symbol);
@@ -502,8 +525,10 @@ export class AccountEngine {
         s.openTradeTs = null;
         s.openTradePeak = 0;
         // A profitable completed trade earns the ticker +1 sentiment:
-        // it has paid this account before, so it grades higher.
+        // it has paid this account before, so it grades higher. A loss
+        // demotes it one point the other way -- bad payers trade less.
         if (pnl > 0) s.sentiment.tradeWins = (s.sentiment.tradeWins ?? 0) + 1;
+        else if (pnl < 0) s.sentiment.tradeLosses = (s.sentiment.tradeLosses ?? 0) - 1;
       }
     } else {
       this.tradePnl.set(order.symbol, pnl);
@@ -531,6 +556,14 @@ export class AccountEngine {
   }
 
   openSymbol(symbol: string, byUser = false): void {
+    // Banned tickers: Alpaca told us this asset does not exist on its
+    // exchange (FX pairs, OTC odds and ends). It can never mirror, so
+    // trading it locally would just manufacture fake positions. Only
+    // the user can force one open.
+    if (this.untradeableSymbols.has(symbol) && !byUser) {
+      this.config.log(`not watching ${symbol}: Alpaca does not list this asset (fake-stock blacklist)`);
+      return;
+    }
     if (this.openSymbols.has(symbol)) {
       if (byUser) this.userSymbols.add(symbol);
       return;
@@ -614,7 +647,15 @@ export class AccountEngine {
   // order history stay untouched.
   deposit(amount: number): void {
     if (!(amount > 0)) return;
-    this.broker.account.cash += amount;
+    // A NaN-poisoned balance ignores deposits (NaN + X = NaN): repair
+    // it instead of swallowing the user's money.
+    if (!Number.isFinite(this.broker.account.cash)) {
+      this.config.log(`DEPOSIT: cash was ${this.broker.account.cash} (NaN-poisoned) -- repairing: new cash $${amount.toFixed(2)}`);
+      this.broker.account.cash = amount;
+    } else {
+      this.broker.account.cash += amount;
+    }
+    if (!Number.isFinite(this.broker.account.starting_cash)) this.broker.account.starting_cash = 0;
     this.broker.account.starting_cash += amount;
     this.config.log(`DEPOSIT: $${amount.toFixed(2)} added -- cash $${this.broker.account.cash.toFixed(2)}, baseline raised to $${this.broker.account.starting_cash.toFixed(2)} (no P&L impact)`);
   }
@@ -963,6 +1004,16 @@ export class AccountEngine {
     if (nowTs - quote.market_timestamp > MARKET_CLOSED_AFTER_SEC) {
       this.closedMarkets.add(symbol);
       this.broker.process(symbol, 0, nowTs); // expires old orders, fills nothing
+      // Closed = dropped: a stock that has not printed in 3+ minutes is
+      // dead weight on the watchlist (and a no-trade FX/OTC symbol is
+      // pure noise). Drop it through the culling pattern -- everything
+      // the user pinned or that holds shares/orders is immune (user
+      // pins stay; closeSymbol refuses while shares are held).
+      if (!this.userSymbols.has(symbol) && !this.isPrioritySymbol(symbol)) {
+        this.config.log(`${symbol}: culled -- market closed / no trades in ${MARKET_CLOSED_AFTER_SEC}s`);
+        this.closeSymbol(symbol);
+        return false;
+      }
       this.logOnChange(symbol, "market closed or no recent trades -- waiting");
       return false;
     }
@@ -1008,6 +1059,15 @@ export class AccountEngine {
       this.config.log(
         `${symbol} culled for profit losses over the 20 week period and week (${state.weeklyTrendPct?.toFixed(1)}% over the 20 weeks)`
       );
+      this.closeSymbol(symbol);
+      return false;
+    }
+    // A ticker that has cost the account $15+ across its closed trades
+    // is a badie: culled so the bot never re-trades it (the user can
+    // still pin it by hand). Deliberately NOT priority-immune --
+    // repeated losses with money on the line are exactly the demotion.
+    if (!this.userSymbols.has(symbol) && (this.lifetimePnl.get(symbol) ?? 0) <= -15.0) {
+      this.config.log(`${symbol} culled: lifetime trade losses hit $${(this.lifetimePnl.get(symbol) ?? 0).toFixed(2)} -- a badie gets no re-trades`);
       this.closeSymbol(symbol);
       return false;
     }

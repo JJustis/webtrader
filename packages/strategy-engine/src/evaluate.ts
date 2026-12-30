@@ -10,6 +10,7 @@ import {
   recentRangeWindow,
   recordPrice,
   fastDropDetected,
+  swingAverage,
 } from "./swingStats.js";
 import { classifyFlatTrend, confirmedDowntrend, FLAT_TREND_MAX_HOLD_SEC } from "./trends.js";
 import { isPanicLoss, hasPositionCapacity, hasSufficientCash } from "./riskManagerPure.js";
@@ -200,6 +201,19 @@ export function evaluate(deps: EvaluateDeps): boolean {
       `no buy: market-open warmup -- ${Math.ceil(deps.buyWarmupRemainingSec / 60)}m left of watching the tape before trading`
     );
     return false;
+  }
+
+  // First buy of the day for this ticker must land BELOW the average
+  // price of the past 10 minutes: no buying at or above the tape's
+  // mean -- the first entry earns the dip or it doesn't happen. Later
+  // buys (after a completed trade) are governed by the re-buy rule.
+  const dayStart = Math.floor(nowTs / 86400) * 86400;
+  if (state.lastTradeTs < dayStart) {
+    const avg10 = swingAverage(state, nowTs, 600.0);
+    if (avg10 !== null && livePrice >= avg10) {
+      log(`no buy: first buy of the day must be below the 10-minute average $${avg10.toFixed(2)} -- now $${livePrice.toFixed(2)}`);
+      return false;
+    }
   }
 
   // Spike-swing proportion: the stock's live swings should match the

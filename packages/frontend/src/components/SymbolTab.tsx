@@ -75,6 +75,9 @@ export function SymbolTab({
   const [weekBars, setWeekBars] = useState<BarView[] | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
+  // LIVE price-history view: re-fetches the current day's bars every
+  // 15 seconds so the timeline tracks the session as it prints.
+  const [liveRefresh, setLiveRefresh] = useState(false);
   const [news, setNews] = useState<NewsView[] | null>(null);
   const [newsError, setNewsError] = useState<string | null>(null);
   const [newsLoading, setNewsLoading] = useState(false);
@@ -99,6 +102,15 @@ export function SymbolTab({
   useEffect(() => {
     if (price > 0 && limit === "") setLimit(price.toFixed(2));
   }, [price, limit]);
+
+  // LIVE: keep the current-day price timeline fresh (15s re-fetch).
+  useEffect(() => {
+    if (!liveRefresh) return;
+    loadHistory("1d");
+    const id = setInterval(() => loadHistory("1d"), 15_000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveRefresh, symbol]);
 
   async function loadHistory(kind: MarketDetailKind) {
     setHistoryKind(kind);
@@ -217,6 +229,30 @@ export function SymbolTab({
       </section>
 
       <AvgProfitRates history={snapshot.equityHistory} />
+
+      <section className="card">
+        <div className="card-head">
+          <h3>Trading performance in {symbol}</h3>
+          <span className="hint">current trade and lifetime, this ticker</span>
+        </div>
+        <div className="stat-grid" style={{ display: "flex", gap: 24, flexWrap: "wrap" }}>
+          <div>
+            <div className="tile-label">Current trade / today</div>
+            <b style={{ color: (shares > 0 ? unrealized : snapshot.tradingPerformance?.[symbol]?.openPnl ?? 0) >= 0 ? "var(--up, #3fbf62)" : "#e5484d" }}>
+              {(shares > 0 ? unrealized : snapshot.tradingPerformance?.[symbol]?.openPnl ?? 0) >= 0 ? "+" : ""}
+              {money(shares > 0 ? unrealized : snapshot.tradingPerformance?.[symbol]?.openPnl ?? 0)}
+            </b>
+          </div>
+          <div>
+            <div className="tile-label">Lifetime trading in {symbol}</div>
+            <b style={{ color: (snapshot.tradingPerformance?.[symbol]?.lifetime ?? 0) >= 0 ? "var(--up, #3fbf62)" : "#e5484d" }}>
+              {(snapshot.tradingPerformance?.[symbol]?.lifetime ?? 0) >= 0 ? "+" : ""}
+              {money(snapshot.tradingPerformance?.[symbol]?.lifetime ?? 0)}
+            </b>
+            <div className="tile-label">cull threshold lives in Account controls</div>
+          </div>
+        </div>
+      </section>
 
       <section className="card">
         <div className="card-head">
@@ -400,6 +436,16 @@ export function SymbolTab({
             </button>
             <button className={`btn ${historyKind === "1w" ? "primary" : ""}`} onClick={() => loadHistory("1w")}>
               1 Week
+            </button>
+            <button
+              className={`btn ${liveRefresh ? "primary" : ""}`}
+              onClick={() => {
+                const next = !liveRefresh;
+                setLiveRefresh(next);
+                if (next) loadHistory("1d");
+              }}
+            >
+              {liveRefresh ? "LIVE (refreshing)" : "Live"}
             </button>
             <button className={`btn ${historyKind === "20w" ? "primary" : ""}`} onClick={() => loadHistory("20w")}>
               20 Week

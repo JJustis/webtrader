@@ -788,6 +788,20 @@ export class AccountEngine {
     return false;
   }
 
+  /** Per-ticker trading performance for the UI: open-trade P&L (live)
+   *  and lifetime realized P&L from trading that ticker. */
+  tradingPerformance(): Record<string, { openPnl: number; lifetime: number }> {
+    const out: Record<string, { openPnl: number; lifetime: number }> = {};
+    for (const symbol of this.openSymbols) {
+      const pos = this.broker.account.positions[symbol];
+      const last = this.lastPrices.get(symbol);
+      const openPnl = pos && pos.shares > 0 && last !== undefined ? (last - pos.avg_price) * pos.shares : 0;
+      const lifetime = this.lifetimePnl.get(symbol) ?? 0;
+      if (pos || lifetime !== 0) out[symbol] = { openPnl, lifetime };
+    }
+    return out;
+  }
+
   listClosedMarkets(): string[] {
     return Array.from(this.closedMarkets);
   }
@@ -1076,12 +1090,15 @@ export class AccountEngine {
     // is a badie: culled so the bot never re-trades it (the user can
     // still pin it by hand). Deliberately NOT priority-immune --
     // repeated losses with money on the line are exactly the demotion.
+    const cullAt = this.config.settings.cull_stock_loss_dollars;
+    const lifetime = this.lifetimePnl.get(symbol) ?? 0;
     if (
+      cullAt > 0 &&
       !this.userSymbols.has(symbol) &&
-      (this.lifetimePnl.get(symbol) ?? 0) <= -15.0 &&
+      lifetime <= -cullAt &&
       (this.broker.account.positions[symbol]?.shares ?? 0) === 0
     ) {
-      this.config.log(`${symbol} culled: lifetime trade losses hit $${(this.lifetimePnl.get(symbol) ?? 0).toFixed(2)} -- a badie gets no re-trades`);
+      this.config.log(`${symbol} culled: lifetime trading loss hit $${lifetime.toFixed(2)} (cull at -$${cullAt.toFixed(2)}) -- a badie gets no re-trades`);
       this.closeSymbol(symbol);
       return false;
     }

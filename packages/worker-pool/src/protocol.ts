@@ -234,6 +234,7 @@ export interface SnapshotMessage {
   killSwitch: boolean;
   mirrorWarning: string | null;
   overrides: Record<string, ManualOverrideEntry>;
+  tradingPerformance: Record<string, { openPnl: number; lifetime: number }>;
   lastPrices: Record<string, number>;
   openSymbols: string[];
   symbols: Record<string, SymbolViewMessage>;

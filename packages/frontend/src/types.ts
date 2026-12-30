@@ -88,6 +88,7 @@ export interface AccountSnapshot {
   training?: boolean;
   mirrorWarning: string | null;
   overrides: Record<string, { buy_price?: number; sell_price?: number; dollars: number }>;
+  tradingPerformance?: Record<string, { openPnl: number; lifetime: number }>;
   equityHistory: Array<{ ts: number; equity: number; realizedPnl: number }>;
   logs: string[];
 }

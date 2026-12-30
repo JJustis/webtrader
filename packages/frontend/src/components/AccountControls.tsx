@@ -11,6 +11,7 @@ const NUMBER_SETTINGS = [
   ["max_positions", "Max positions"],
   ["aggressiveness", "Aggressiveness (0 to 1)"],
   ["stop_loss_dollars", "Hard stop loss per share ($, 0 = off)"],
+  ["cull_stock_loss_dollars", "Cull stock on historical loss ($, 0 = off)"],
 ] as const;
 
 type Settings = Record<string, number | boolean>;

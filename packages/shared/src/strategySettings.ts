@@ -47,6 +47,8 @@ export interface StrategySettings {
   // P&L reaches -stop_loss_dollars is sold at market immediately,
   // ignoring minimum-hold and green-only rules. 0 disables it.
   stop_loss_dollars: number;
+  /** Cull a ticker from tradeability when its lifetime trading loss reaches this many dollars. 0 = off. */
+  cull_stock_loss_dollars: number;
   trend_reversal_dollars: number;
   trend_reversal_pct: number;
   trend_reversal_arm_dollars: number;
@@ -79,7 +81,8 @@ export function defaultStrategySettings(): StrategySettings {
     panic_loss_dollars: -50.0,
     fast_drop_dollars: 5.0,
     fast_drop_window_sec: 20.0,
-    stop_loss_dollars: 5.0, // hard stop: sell at market at -$5/share; 0 = off
+    stop_loss_dollars: 5.0,
+    cull_stock_loss_dollars: 15.0, // hard stop: sell at market at -$5/share; 0 = off
     trend_reversal_dollars: 5.0,
     trend_reversal_pct: 1.0,
     trend_reversal_arm_dollars: 1.0,
@@ -142,6 +145,7 @@ const SETTINGS_RANGES: Record<string, [number, number]> = {
   panic_loss_dollars: [-1_000_000, -0.01],
   fast_drop_dollars: [0.01, 1_000_000],
   stop_loss_dollars: [0, 1_000_000], // 0 disables the hard stop
+  cull_stock_loss_dollars: [0, 1_000_000], // 0 disables the historical-loss cull
   fast_drop_window_sec: [1, 3600],
   trend_reversal_dollars: [0.01, 1_000_000],
   trend_reversal_pct: [0.01, 100],

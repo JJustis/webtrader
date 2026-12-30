@@ -233,6 +233,7 @@ function sendSnapshot(): void {
     training: engine.isTraining(),
     mirrorWarning: engine.mirrorWarning,
     overrides: engine.listOverrides(),
+    tradingPerformance: engine.tradingPerformance(),
   });
 }
 

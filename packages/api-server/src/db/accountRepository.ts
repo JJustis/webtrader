@@ -201,7 +201,7 @@ export class AccountRepository {
         discover_min_rise_pct, discovery_boost, diversifier_boost, swing_window_sec, aggressiveness, profit_lock_dollars, aged_profit_take_dollars,
         downtrend_sell_rise_pct, min_loss_exit_age_sec, panic_loss_pct, panic_loss_dollars, fast_drop_dollars,
         fast_drop_window_sec, trend_reversal_dollars, trend_reversal_pct, trend_reversal_arm_dollars, stop_loss_dollars,
-        hyper_trade
+        hyper_trade, cull_stock_loss_dollars
        FROM strategy_settings WHERE account_id = $1`,
       [accountId]
     );

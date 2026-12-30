@@ -74,6 +74,9 @@ export interface SymbolState {
   yearlyHadBigDip: boolean;
   openTradeTs: number | null; // null = not currently holding
   openTradePeak: number;
+  /** Price of the last completed exit for this ticker. The re-buy rule
+   *  refuses to buy back at or above this price -- wait for a drop. */
+  lastExitPrice: number;
   lastBuyNudgeTs: number;
   lastStatusTs: number;
 }
@@ -95,6 +98,7 @@ export function newSymbolState(): SymbolState {
     yearlyHadBigDip: false,
     openTradeTs: null,
     openTradePeak: 0,
+    lastExitPrice: 0,
     lastBuyNudgeTs: 0,
     lastStatusTs: 0,
   };

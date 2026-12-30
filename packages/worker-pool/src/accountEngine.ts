@@ -76,7 +76,7 @@ interface MirrorRetry {
 export interface EngineState {
   account: Account;
   openSymbols: string[];
-  trades: Record<string, { openTradeTs: number | null; openTradePeak: number; lastTradeTs: number; pnl: number }>;
+  trades: Record<string, { openTradeTs: number | null; openTradePeak: number; lastTradeTs: number; lastExitPrice?: number; pnl: number }>;
   lastPrices: Record<string, number>;
   risk: AccountRiskState;
   tuner: GeneticTunerState;
@@ -310,6 +310,7 @@ export class AccountEngine {
       s.openTradeTs = trade.openTradeTs;
       s.openTradePeak = trade.openTradePeak;
       s.lastTradeTs = trade.lastTradeTs;
+      s.lastExitPrice = trade.lastExitPrice ?? 0;
       if (trade.pnl) this.tradePnl.set(symbol, trade.pnl);
     }
     this.lastPrices = new Map(Object.entries(state.lastPrices));
@@ -332,6 +333,7 @@ export class AccountEngine {
         openTradeTs: s.openTradeTs,
         openTradePeak: s.openTradePeak,
         lastTradeTs: s.lastTradeTs,
+        lastExitPrice: s.lastExitPrice ?? 0,
         pnl: this.tradePnl.get(symbol) ?? 0,
       };
     }
@@ -524,6 +526,9 @@ export class AccountEngine {
       if (s) {
         s.openTradeTs = null;
         s.openTradePeak = 0;
+        // Record the exit price for the re-buy rule: no buying back at
+        // or above the price we just sold -- wait for the next drop.
+        s.lastExitPrice = order.filled_price > 0 ? order.filled_price : s.lastExitPrice;
         // A profitable completed trade earns the ticker +1 sentiment:
         // it has paid this account before, so it grades higher. A loss
         // demotes it one point the other way -- bad payers trade less.

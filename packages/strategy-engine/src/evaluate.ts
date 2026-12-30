@@ -221,6 +221,17 @@ export function evaluate(deps: EvaluateDeps): boolean {
     log(`spike-down entry at the window low $${livePrice.toFixed(2)} -- proportion gate waived`);
   }
 
+  // Re-buy rule (applies in normal AND hyper trading): if the last
+  // completed trade for this ticker exited at the current price or
+  // higher, do not rebuy -- wait until the price drops below that exit
+  // and buy the drop instead. Prevents churn: sell at $20, rebuy at
+  // $20, lose the spread.
+  const lastExit = state.lastExitPrice;
+  if (lastExit > 0 && livePrice >= lastExit) {
+    log(`no buy: waiting for the next drop -- last exit was $${lastExit.toFixed(2)}, now $${livePrice.toFixed(2)}`);
+    return false;
+  }
+
   if (
     !dataStale &&
     !weeklyDown &&

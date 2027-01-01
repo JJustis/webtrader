@@ -20,7 +20,7 @@ export interface DiscoveryDeps {
   // discovery call sites always pass false, since discovery opens
   // symbols in the background without stealing focus. That's a
   // UI-only concern with no server-side equivalent, so omitted here.
-  openSymbolCb: (symbol: string) => void;
+  openSymbolCb: (symbol: string) => void | Promise<void>;
   nowTs: number;
   log: (msg: string) => void;
 }
@@ -99,7 +99,7 @@ export async function maybeDiscover(deps: DiscoveryDeps): Promise<void> {
         `DISCOVER: ${symbol} looks bullish (${score >= 0 ? "+" : ""}${score}${strongTrend ? ", confirmed 20wk+1yr uptrend" : ""}) -- opening & watching.` +
           (hitHeadline === "" ? "" : ` "${hitHeadline}"`)
       );
-      deps.openSymbolCb(symbol);
+      await deps.openSymbolCb(symbol);
     } else {
       deps.log(`DISCOVER: ${symbol} sentiment ${score >= 0 ? "+" : ""}${score}, skipping.`);
     }
@@ -183,7 +183,7 @@ export async function maybeDiscoverVolatile(deps: DiscoveryDeps): Promise<void> 
       deps.log(
         `DISCOVER(volatile): ${symbol} volatility ${volatilityPct.toFixed(1)}%, up ${q.pct.toFixed(1)}% today, sentiment ${score >= 0 ? "+" : ""}${score} -- opening & watching.`
       );
-      deps.openSymbolCb(symbol);
+      await deps.openSymbolCb(symbol);
     } else {
       deps.log(
         `DISCOVER(volatile): ${symbol} volatility ${volatilityPct.toFixed(1)}%, up ${q.pct.toFixed(1)}% today, but sentiment ${score >= 0 ? "+" : ""}${score} too low, skipping.`

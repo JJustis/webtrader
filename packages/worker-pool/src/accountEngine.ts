@@ -46,6 +46,10 @@ export type StrategyVariant = "paper_mirror" | "live_mirror" | "yahoo_only";
 // A quote whose last real trade is older than this means the market is
 // closed (or the symbol is not trading): no orders are placed or filled.
 export const MARKET_CLOSED_AFTER_SEC = 180;
+// Culling waits for ONE HOUR of no prints (not the 3-minute trading
+// halt): a stock that has not traded for an hour is dead weight; a
+// stock quiet for a few minutes is just paused (premarket, halt).
+export const CULL_MARKET_CLOSED_SEC = 3600;
 // Watchlist cap. Hundreds are supportible because the worker ticks
 // money-on-the-line symbols every cycle and rotates the rest (see
 // accountWorker's tick case) -- watching a symbol costs almost nothing
@@ -1054,15 +1058,16 @@ export class AccountEngine {
     if (nowTs - quote.market_timestamp > MARKET_CLOSED_AFTER_SEC) {
       this.closedMarkets.add(symbol);
       this.broker.process(symbol, 0, nowTs); // expires old orders, fills nothing
-      // Closed = dropped: a stock that has not printed in 3+ minutes is
-      // dead weight on the watchlist (and a no-trade FX/OTC symbol is
-      // pure noise). Drop it through the culling pattern -- everything
-      // the user pinned or that holds shares/orders is immune (user
-      // pins stay; closeSymbol refuses while shares are held).
-      if (!this.userSymbols.has(symbol) && !this.isPrioritySymbol(symbol)) {
-        this.config.log(`${symbol}: culled -- market closed / no trades in ${MARKET_CLOSED_AFTER_SEC}s`);
-        this.closeSymbol(symbol);
-        return false;
+      // Cull only after ONE HOUR of silence: a few quiet minutes is a
+      // pause (premarket, halt); an hour is dead weight. The trading
+      // halt above stays at 3 minutes. User pins and money-on-the-line
+      // symbols are immune.
+      if (nowTs - quote.market_timestamp > CULL_MARKET_CLOSED_SEC) {
+        if (!this.userSymbols.has(symbol) && !this.isPrioritySymbol(symbol)) {
+          this.config.log(`${symbol}: culled -- no trades for ${(CULL_MARKET_CLOSED_SEC / 3600).toFixed(0)} hour(s)`);
+          this.closeSymbol(symbol);
+          return false;
+        }
       }
       this.logOnChange(symbol, "market closed or no recent trades -- waiting");
       return false;
@@ -1301,7 +1306,28 @@ export class AccountEngine {
       symbolStates: this.symbolStates,
       openSymbols: () => new Set(this.openSymbols),
       openPositionCount: () => this.openPositionCount(),
-      openSymbolCb: (symbol) => this.openSymbol(symbol),
+      openSymbolCb: async (symbol) => {
+        // Cheap client-side filter first: indices (^GSPC) and FX pairs
+        // (JPY=X) are never tradable equities on Alpaca -- do not even
+        // ask, and do not watch them.
+        if (symbol.startsWith("^") || symbol.includes("=")) {
+          this.config.log(`not watching ${symbol}: not a tradable Alpaca equity (index/FX)`);
+          return;
+        }
+        // Then the authoritative check: no fake stock (JPY=X-style 422
+        // surprise) enters the watchlist at all anymore. Blacklist the
+        // fakes here too, so the answer is remembered.
+        const mirror = this.config.mirrorAdapter;
+        if (mirror) {
+          const ok = await mirror.assetTradable(symbol);
+          if (!ok) {
+            this.untradeableSymbols.add(symbol);
+            this.config.log(`FAKE STOCK: ${symbol} does not exist on Alpaca -- blacklisted before watching`);
+            return;
+          }
+        }
+        this.openSymbol(symbol);
+      },
       nowTs,
       log: this.config.log,
     };

@@ -93,6 +93,29 @@ export class AlpacaAdapter {
   // exactly the ways Alpaca's own books never are, so a SELL mirror
   // call is re-verified against Alpaca directly before ever reaching
   // the order endpoint, same defense-in-depth as the C++ original.
+  // Authoritative "does this asset exist and is it tradable" check
+  // against Alpaca's asset endpoint. Discovery uses it BEFORE opening a
+  // symbol, so fake stocks (FX pairs like JPY=X, indices, delisted
+  // tickers) never enter the watchlist at all instead of being caught
+  // only after a local fill fails to mirror. Results are cached for
+  // the engine lifetime -- Alpaca's answer about an asset does not
+  // change minute to minute.
+  private assetChecked = new Map<string, boolean>();
+  async assetTradable(symbol: string): Promise<boolean> {
+    const hit = this.assetChecked.get(symbol);
+    if (hit !== undefined) return hit;
+    let ok = false;
+    try {
+      const body = await this.authedRequest("GET", `${this.tradingBaseUrl}/assets/${encodeURIComponent(symbol)}`);
+      const j = JSON.parse(body);
+      ok = j.tradable === true && j.status === "active";
+    } catch {
+      ok = false; // 404 or any error -- treat as not tradable
+    }
+    this.assetChecked.set(symbol, ok);
+    return ok;
+  }
+
   async fetchRealHeldShares(symbol: string): Promise<number> {
     try {
       const body = await this.authedRequest("GET", `${this.tradingBaseUrl}/positions/${symbol}`);

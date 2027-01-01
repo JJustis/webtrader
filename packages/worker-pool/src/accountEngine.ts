@@ -88,6 +88,13 @@ export interface EngineState {
   userSymbols?: string[];
   overrides?: Record<string, ManualOverrideEntry>; // the user's own prices per symbol
   training?: boolean; // GA training mode (Start training toggle)
+  /** Lifetime realized P&L per ticker from closed trades (the badie
+   *  ledger) -- survives restarts so a money-loser stays banned. */
+  lifetimePnl?: Record<string, number>;
+  /** Tickers Alpaca rejected as nonexistent -- survives restarts. */
+  untradeableSymbols?: string[];
+  /** Day (UTC) the daily reset last ran -- drives the daily cull reset. */
+  cullResetDay?: number;
 }
 
 export interface AccountEngineConfig {
@@ -321,6 +328,10 @@ export class AccountEngine {
     this.mirrorWarningText = state.mirrorWarning;
     for (const [symbol, o] of Object.entries(state.overrides ?? {})) this.config.manualOverrides.set(symbol, o);
     for (const s of state.userSymbols ?? []) this.userSymbols.add(s);
+    // The badie ledger and fake-stock blacklist survive restarts: a
+    // money-loser stays banned, a non-existent Alpaca asset stays out.
+    this.lifetimePnl = new Map(Object.entries(state.lifetimePnl ?? {}));
+    this.untradeableSymbols = new Set(state.untradeableSymbols ?? []);
     this.training = state.training ?? false;
   }
 
@@ -348,6 +359,9 @@ export class AccountEngine {
       mirrorRetries: this.mirrorRetries,
       mirrorWarning: this.mirrorWarningText,
       userSymbols: Array.from(this.userSymbols),
+      lifetimePnl: Object.fromEntries(this.lifetimePnl),
+      untradeableSymbols: Array.from(this.untradeableSymbols),
+      cullResetDay: this.cullResetDay,
       overrides: this.listOverrides(),
       training: this.training,
     };
@@ -703,6 +717,17 @@ export class AccountEngine {
   async cullTickers(nowTs: number): Promise<void> {
     if (nowTs - this.lastCullTs < CULL_EVERY_SEC) return;
     this.lastCullTs = nowTs;
+    // Daily reset: once per UTC day the badie ledger and the batch-cull
+    // memory clear, so every day starts with a fresh cull list. The
+    // fake-stock blacklist is NOT cleared (Alpaca's answer is
+    // permanent), and the user's pins are untouched. The batch cull
+    // pattern and 10-minute cadence below are unchanged.
+    const today = Math.floor(nowTs / 86400);
+    if (this.cullResetDay !== today) {
+      this.cullResetDay = today;
+      this.lifetimePnl.clear();
+      this.config.log(`CULL RESET: new day -- the badie ledger and cull history cleared, every ticker starts fresh`);
+    }
     const watched = [...this.openSymbols];
     if (watched.length <= CULL_MIN_WATCHLIST) return;
     const candidates: CullCandidate[] = [];
@@ -744,6 +769,7 @@ export class AccountEngine {
   }
 
   private lastCullTs = 0;
+  private cullResetDay = 0; // UTC day of the last daily cull reset
 
   closeSymbol(symbol: string): void {
     if ((this.broker.account.positions[symbol]?.shares ?? 0) !== 0) {

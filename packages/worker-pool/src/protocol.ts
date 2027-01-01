@@ -108,6 +108,10 @@ export interface PanicCloseMessage {
   type: "panicClose";
 }
 
+export interface RefreshCullListMessage {
+  type: "refreshCullList";
+}
+
 export interface DepositMessage {
   type: "deposit";
   amount: number;
@@ -186,6 +190,7 @@ export type WorkerInboundMessage =
   | UpdateSettingsMessage
   | SubmitOrderMessage
   | PanicCloseMessage
+  | RefreshCullListMessage
   | DepositMessage
   | ResetTunerMessage
   | SetTrainingMessage

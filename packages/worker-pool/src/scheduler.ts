@@ -313,6 +313,12 @@ export class Scheduler {
     this.workers.get(accountId)?.worker.postMessage({ type: "panicClose" } satisfies WorkerInboundMessage);
   }
 
+  // The Refresh cull list button: clear the badie ledger and queue a
+  // fresh discovery sweep on the account's next tick.
+  refreshCullList(accountId: string): void {
+    this.workers.get(accountId)?.worker.postMessage({ type: "refreshCullList" } satisfies WorkerInboundMessage);
+  }
+
   // Adds new cash to a running account (a funding transfer in a real
   // run). Raises the P&L baseline by the same amount so a deposit is
   // never counted as profit.

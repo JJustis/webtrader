@@ -780,6 +780,18 @@ export class AccountEngine {
   private lastCullTs = 0;
   private cullResetDay = 0; // UTC day of the last daily cull reset
 
+  // The Refresh cull list button: does on demand what the daily reset
+  // does at midnight -- clears the badie ledger and cull memory so
+  // every ticker is instantly tradeable again -- and forces discovery
+  // to run a fresh sweep on the very next tick (lastDiscoverTs reset).
+  refreshCullList(nowTs: number): void {
+    this.lifetimePnl.clear();
+    this.cullResetDay = Math.floor(nowTs / 86400); // don't double-clear at midnight
+    this.lastDiscoverTs = 0;
+    this.lastVolatileDiscoverTs = 0;
+    this.config.log(`CULL LIST REFRESHED by user -- badie ledger cleared, discovery sweep queued for next tick`);
+  }
+
   closeSymbol(symbol: string): void {
     if ((this.broker.account.positions[symbol]?.shares ?? 0) !== 0) {
       this.config.log(`cannot remove ${symbol} while holding shares of it`);

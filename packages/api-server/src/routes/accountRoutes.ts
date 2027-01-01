@@ -403,6 +403,18 @@ export function createAccountRoutes(
     })
   );
 
+  // The Refresh cull list button: clear the badie ledger and cull
+  // memory (same as the daily reset) and force a fresh discovery sweep
+  // on the next tick, so the watchlist repopulates immediately.
+  router.post(
+    "/:id/refresh-cull-list",
+    owned(async (account, _req, res) => {
+      if (!scheduler.isRunning(account.id)) return res.status(409).json({ error: "start the account first" });
+      scheduler.refreshCullList(account.id);
+      res.status(204).send();
+    })
+  );
+
   router.post(
     "/:id/reset-tuner",
     owned(async (account, _req, res) => {

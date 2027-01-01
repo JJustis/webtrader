@@ -66,6 +66,9 @@ async function handleMessage(msg: WorkerInboundMessage): Promise<void> {
     case "panicClose":
       engine?.panicClose(Date.now() / 1000);
       break;
+    case "refreshCullList":
+      engine?.refreshCullList(Date.now() / 1000);
+      break;
     case "deposit":
       engine?.deposit(msg.amount);
       break;

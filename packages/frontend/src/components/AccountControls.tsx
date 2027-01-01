@@ -133,6 +133,11 @@ export function AccountControls({
     </label>
   );
 
+  const refreshCullList = () =>
+    run(async () => {
+      await authedFetch(`/api/accounts/${accountId}/refresh-cull-list`, { method: "POST" });
+    });
+
   const panicClose = () =>
     run(async () => {
       const ok = window.confirm(
@@ -159,6 +164,15 @@ export function AccountControls({
         </button>
         <span className="hint">
           Cancels every order, sells every position at market, and turns automatic trading off for this account.
+        </span>
+      </div>
+
+      <div className="panic-bar">
+        <button className="btn" disabled={!snapshot} onClick={refreshCullList}>
+          ♻ Refresh cull list
+        </button>
+        <span className="hint">
+          Clears the badie ledger (every ticker instantly tradeable again) and forces a fresh discovery sweep on the next tick.
         </span>
       </div>
 

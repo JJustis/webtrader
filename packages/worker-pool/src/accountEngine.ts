@@ -129,6 +129,9 @@ export class AccountEngine {
   private lastPrices = new Map<string, number>();
   private lastQuotes = new Map<string, { price: number; change: number; pct: number; dayLow: number; dayHigh: number; fetchedAt: number; marketTs: number }>();
   private closedMarkets = new Set<string>();
+  /** When each watched symbol was opened -- gives discovery picks a
+   *  grace hour before the inactivity cull may touch them. */
+  private openedTs = new Map<string, number>();
   /** Tickers Alpaca rejected as nonexistent (FX pairs etc.) -- never mirrored, never locally traded. */
   private untradeableSymbols = new Set<string>();
   private tradePnl = new Map<string, number>(); // realized P&L of the position currently open
@@ -621,6 +624,8 @@ export class AccountEngine {
     }
     this.openSymbols.add(symbol);
     if (byUser) this.userSymbols.add(symbol);
+    // openedTs is stamped on the symbol's first tick (tickSymbol), the
+    // one place a trusted nowTs is always in scope.
     // Discovery may already have scored this symbol; keep that.
     if (!this.symbolStates.has(symbol)) this.symbolStates.set(symbol, newSymbolState());
   }
@@ -786,6 +791,7 @@ export class AccountEngine {
     this.userSymbols.delete(symbol);
     this.symbolStates.delete(symbol);
     this.closedMarkets.delete(symbol);
+    this.openedTs.delete(symbol);
     this.lastPrices.delete(symbol);
     this.lastQuotes.delete(symbol);
   }
@@ -1055,14 +1061,21 @@ export class AccountEngine {
       marketTs: quote.market_timestamp,
     });
 
+    // First time we tick this symbol: start its watchlist clock. That
+    // clock is what gives a fresh discovery pick its grace hour.
+    if (!this.openedTs.has(symbol)) this.openedTs.set(symbol, nowTs);
+
     if (nowTs - quote.market_timestamp > MARKET_CLOSED_AFTER_SEC) {
       this.closedMarkets.add(symbol);
       this.broker.process(symbol, 0, nowTs); // expires old orders, fills nothing
       // Cull only after ONE HOUR of silence: a few quiet minutes is a
       // pause (premarket, halt); an hour is dead weight. The trading
       // halt above stays at 3 minutes. User pins and money-on-the-line
-      // symbols are immune.
-      if (nowTs - quote.market_timestamp > CULL_MARKET_CLOSED_SEC) {
+      // symbols are immune. And a freshly discovered pick gets its full
+      // hour in the watchlist first -- it was just added, so "no trades
+      // in the last hour" says nothing about it yet.
+      const watchedFor = nowTs - (this.openedTs.get(symbol) ?? 0);
+      if (nowTs - quote.market_timestamp > CULL_MARKET_CLOSED_SEC && watchedFor > CULL_MARKET_CLOSED_SEC) {
         if (!this.userSymbols.has(symbol) && !this.isPrioritySymbol(symbol)) {
           this.config.log(`${symbol}: culled -- no trades for ${(CULL_MARKET_CLOSED_SEC / 3600).toFixed(0)} hour(s)`);
           this.closeSymbol(symbol);

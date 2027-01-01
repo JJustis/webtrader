@@ -152,14 +152,78 @@ export class YahooMarketData {
 
   async news(symbolIn: string, maxItems = 15): Promise<NewsItem[]> {
     const symbol = toUpper(symbolIn);
-    const url = `https://feeds.finance.yahoo.com/rss/2.0/headline?s=${symbol}&region=US&lang=en-US`;
-    let body: string;
-    try {
-      body = await httpGet(url);
-    } catch (e) {
-      throw new MarketDataError(`News feed error: ${(e as Error).message}`);
+    // Yahoo's per-symbol feed first (it is the only one that knows the
+    // ticker), then the general financial feeds (CNBC, MarketWatch,
+    // Investing.com, Financial Times) filtered to headlines that
+    // mention the company or its ticker. Yahoo failing alone is not
+    // fatal while the others answer; all failing is.
+    const feeds: Array<{ url: string; source: string }> = [
+      { url: `https://feeds.finance.yahoo.com/rss/2.0/headline?s=${symbol}&region=US&lang=en-US`, source: "Yahoo Finance" },
+      { url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114", source: "CNBC" }, // top news
+      { url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258", source: "CNBC Markets" },
+      { url: "https://www.marketwatch.com/rss/topstories", source: "MarketWatch" },
+      { url: "https://www.investing.com/rss/news_25.rss", source: "Investing.com" },
+      { url: "https://www.ft.com/rss/home", source: "Financial Times" },
+    ];
+    const results = await Promise.allSettled(
+      feeds.map(async ({ url, source }) => {
+        const body = await httpGet(url);
+        const items = parseRssItems(body, maxItems);
+        for (const item of items) if (item.source === "Yahoo Finance") item.source = source;
+        return { symbol, items };
+      })
+    );
+    const all: NewsItem[] = [];
+    let anyOk = false;
+    for (const r of results) {
+      if (r.status === "fulfilled") {
+        anyOk = true;
+        all.push(...r.value.items);
+      }
     }
-    return parseRssItems(body, maxItems);
+    if (!anyOk) throw new MarketDataError("All news feeds failed");
+    // Relevance filter for the general feeds: keep a headline when it
+    // mentions the ticker (word boundary) or any significant word of
+    // the feed item overlaps... simpler and predictable: the ticker
+    // itself, or the symbol's company fragment users recognize. Since
+    // we only have the ticker here, match the ticker as a whole word
+    // (e.g. "TSLA", "$TSLA"); Yahoo's own per-symbol feed items are
+    // always relevant and pass unfiltered.
+    const names = this.companyNames(symbol);
+    const relevant = all.filter((item) => {
+      if (item.source === "Yahoo Finance") return true;
+      return names.some((name) => {
+        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const re = new RegExp(`(^|[^A-Za-z])(\\$)?${escaped}([^A-Za-z]|$)`, "i");
+        return re.test(item.title);
+      });
+    });
+    // Symbol-specific first, then the general feeds' newest.
+    relevant.sort((a, b) => (a.source === "Yahoo Finance" ? -1 : 0) - (b.source === "Yahoo Finance" ? -1 : 0));
+    return relevant.slice(0, maxItems);
+  }
+
+  /** Looks up a stock's display names for headline matching: the ticker
+   *  itself plus known company names (general financial headlines say
+   *  "Nvidia" or "Tesla", never "NVDA"). Companies beyond the map fall
+   *  back to ticker-word matching only. */
+  private companyNames(symbol: string): string[] {
+    const wellKnown: Record<string, string[]> = {
+      AAPL: ["Apple"], MSFT: ["Microsoft"], NVDA: ["Nvidia"], GOOGL: ["Google", "Alphabet"], GOOG: ["Google", "Alphabet"],
+      AMZN: ["Amazon"], META: ["Meta", "Facebook"], TSLA: ["Tesla"], NFLX: ["Netflix"], AMD: ["AMD", "Advanced Micro Devices"],
+      INTC: ["Intel"], DIS: ["Disney"], WMT: ["Walmart"], KO: ["Coca-Cola"], PEP: ["Pepsi"],
+      JPM: ["JPMorgan", "JP Morgan"], BAC: ["Bank of America"], XOM: ["Exxon"], CVX: ["Chevron"],
+      BA: ["Boeing"], F: ["Ford"], GM: ["General Motors"], GE: ["General Electric"],
+      V: ["Visa"], MA: ["Mastercard"], NFLX2: [], UBER: ["Uber"], ABNB: ["Airbnb"],
+      MCD: ["McDonald's"], NKE: ["Nike"], SBUX: ["Starbucks"], T: ["AT&T"], VZ: ["Verizon"],
+      ORCL: ["Oracle"], CRM: ["Salesforce"], IBM: ["IBM"], CSCO: ["Cisco"], ADBE: ["Adobe"],
+      INTC2: [], PYPL: ["PayPal"], SQ: ["Block", "Square"], COIN: ["Coinbase"], NVDA2: [],
+      TSM: ["TSMC"], BABA: ["Alibaba"], JNJ: ["Johnson & Johnson"], PFE: ["Pfizer"], MRK: ["Merck"],
+      X: ["US Steel"], TSLA3: [], GME: ["GameStop"], AMC: ["AMC"], RIVN: ["Rivian"], LCID: ["Lucid"],
+    };
+    const names = wellKnown[symbol.replace(/=X$/, "")] ?? [];
+    const ticker = symbol.replace(/=X$/, "");
+    return [ticker, ...names];
   }
 
   async trending(maxSymbols = 20): Promise<string[]> {

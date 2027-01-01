@@ -24,6 +24,19 @@ function stripCdata(s: string): string {
   return s;
 }
 
+// Decodes the HTML entities RSS feeds love (&#x2019; &amp; &#8217; ...).
+export function decodeEntities(s: string): string {
+  if (!s.includes("&")) return s;
+  const named: Record<string, string> = {
+    amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", ndash: "–", mdash: "—",
+    rsquo: "’", lsquo: "‘", ldquo: "“", rdquo: "”", hellip: "...",
+  };
+  return s
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&([a-zA-Z]+);/g, (m, name) => named[name] ?? m);
+}
+
 export function parseRssItems(body: string, maxItems: number): NewsItem[] {
   const items: NewsItem[] = [];
   let pos = 0;
@@ -45,7 +58,7 @@ export function parseRssItems(body: string, maxItems: number): NewsItem[] {
     if (source === "") source = "Yahoo Finance";
 
     if (title !== "") {
-      items.push({ title, link, published, source });
+      items.push({ title: decodeEntities(title), link, published, source });
     }
   }
   return items;
